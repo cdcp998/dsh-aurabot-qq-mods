@@ -2,7 +2,7 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { normalizeStatus, formatStatus, formatBrief, formatDuration, formatChoiceList } from '../lib/status.mjs'
+import { normalizeStatus, formatStatus, formatBrief, formatDuration, formatChoiceList, prettyModel } from '../lib/status.mjs'
 
 const FILE = 'Benchy.3mf'
 const PROJECT = 'Benchy'
@@ -394,5 +394,42 @@ describe('formatChoiceList', () => {
   test('短序列号只留前两位', () => {
     const text = formatChoiceList([{ name: 'A', serial: 'ABCD1234' }])
     assert.equal(text, '1. A · 序列号 AB****')
+  })
+
+  test('型号代号翻成产品名：N2S 显示 A1，未知代号原样保留', () => {
+    const text = formatChoiceList([
+      { name: 'CDCP-A1-1', model: 'N2S', serial: '03900A000000334' },
+      { name: '神秘机', model: 'ZZ9', serial: '03900A000000999' },
+    ])
+    assert.match(text.split('\n')[0], /A1/, 'N2S 要显示成 A1')
+    assert.doesNotMatch(text.split('\n')[0], /N2S/, '不能把内部代号丢给用户')
+    assert.match(text.split('\n')[1], /ZZ9/, '不认识的代号原样返回，绝不猜')
+  })
+})
+
+describe('prettyModel', () => {
+  test('已知代号 -> 产品名（大小写不敏感）', () => {
+    assert.equal(prettyModel('N2S'), 'A1')
+    assert.equal(prettyModel('n2s'), 'A1')
+    assert.equal(prettyModel(' N1 '), 'A1 mini')
+    assert.equal(prettyModel('C11'), 'P1P')
+    assert.equal(prettyModel('C12'), 'P1S')
+    assert.equal(prettyModel('BL-P001'), 'X1 Carbon')
+    assert.equal(prettyModel('bl-p002'), 'X1')
+    assert.equal(prettyModel('O1D'), 'H2D')
+  })
+
+  test('已经是产品名就原样返回，空值给空串', () => {
+    assert.equal(prettyModel('A1'), 'A1')
+    assert.equal(prettyModel('X1 Carbon'), 'X1 Carbon')
+    assert.equal(prettyModel('P1S'), 'P1S')
+    assert.equal(prettyModel(''), '')
+    assert.equal(prettyModel(null), '')
+    assert.equal(prettyModel(undefined), '')
+  })
+
+  test('不认识的代号不猜', () => {
+    assert.equal(prettyModel('ZZ9'), 'ZZ9')
+    assert.equal(prettyModel('BL-P999'), 'BL-P999')
   })
 })

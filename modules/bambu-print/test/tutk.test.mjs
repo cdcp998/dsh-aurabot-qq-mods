@@ -4,7 +4,13 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import {
   buildTutkUrl, parseTutkUrl, mintTutcode, looksLikeTutkUid, TUTK_URL_PREFIX,
+  buildTutkPoPHeaders,
 } from '../lib/tutk.mjs'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { X509Certificate, publicDecrypt, constants as cryptoConstants } from 'node:crypto'
+import { generateSelfSignedCert } from '../lib/tls-cert.mjs'
 
 const TOKEN = 'eyJ-CLOUD-TOKEN-do-not-print-1234567890'
 const UID = 'ABCDEFGHIJKLMNOPQRST'
@@ -76,6 +82,68 @@ test('mintTutcode：无 token / 无 serial / HTTP 401 / 非 JSON / 缺 uid 都�
     assert.match(r.error, re)
     assert.equal(r.error.includes(TOKEN), false)
   }
+})
+
+test('buildTutkPoPHeaders：本地 RSA 签名可公钥还原为 13 位毫秒时间戳，cert_id 采用 issuer:serial', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tutk-pop-'))
+  try {
+    const pair = generateSelfSignedCert({ commonName: 'GLOF3813734089-test', org: 'GLOF3813734089.bambulab.com', keyType: 'rsa' })
+    const certPath = path.join(dir, 'app.pem')
+    const keyPath = path.join(dir, 'app-key.pem')
+    await writeFile(certPath, pair.certPem)
+    await writeFile(keyPath, pair.keyPem)
+    const r = await buildTutkPoPHeaders({ certPath, keyPath, osType: 'linux', now: () => 1730000000123 })
+    assert.equal(r.ok, true, JSON.stringify(r))
+    assert.equal(r.configured, true)
+    assert.equal(r.headers['X-BBL-OS-Type'], 'linux')
+    const cert = new X509Certificate(pair.certPem)
+    assert.equal(r.headers['x-bbl-app-certification-id'], cert.issuer + ':' + cert.serialNumber.toLowerCase())
+    const timestamp = publicDecrypt({ key: cert.publicKey, padding: cryptoConstants.RSA_PKCS1_PADDING }, Buffer.from(r.headers['x-bbl-device-security-sign'], 'base64')).toString()
+    assert.equal(timestamp, '1730000000123')
+    assert.equal(r.headers['X-BBL-Executable-info'], '{}')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('buildTutkPoPHeaders：缺配置不发送伪 PoP；只配一半 fail-closed；证书密钥必须匹配', async () => {
+  assert.deepEqual(await buildTutkPoPHeaders({}), { ok: true, configured: false, headers: {} })
+  assert.equal((await buildTutkPoPHeaders({ certPath: 'cert.pem' })).code, 'POP_CONFIG_INCOMPLETE')
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tutk-pop-'))
+  try {
+    const a = generateSelfSignedCert({ commonName: 'a' })
+    const b = generateSelfSignedCert({ commonName: 'b' })
+    const certPath = path.join(dir, 'a.pem')
+    const keyPath = path.join(dir, 'b-key.pem')
+    await writeFile(certPath, a.certPem)
+    await writeFile(keyPath, b.keyPem)
+    const mismatch = await buildTutkPoPHeaders({ certPath, keyPath })
+    assert.equal(mismatch.code, 'POP_KEY_MISMATCH')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('buildTutkPoPHeaders：Windows leaf 没有真实 executable-info 时拒绝发 PoP', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tutk-pop-'))
+  try {
+    const pair = generateSelfSignedCert({ commonName: 'windows' })
+    const certPath = path.join(dir, 'app.pem')
+    const keyPath = path.join(dir, 'app-key.pem')
+    await writeFile(certPath, pair.certPem)
+    await writeFile(keyPath, pair.keyPem)
+    const r = await buildTutkPoPHeaders({ certPath, keyPath, osType: 'windows' })
+    assert.equal(r.code, 'POP_EXEC_INFO_REQUIRED')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('mintTutcode：PoP headers are forwarded unchanged; 403 remains a clear mint failure', async () => {
+  let seen
+  const popHeaders = { 'x-bbl-app-certification-id': 'issuer:serial', 'x-bbl-device-security-sign': 'signature' }
+  const fetchImpl = async (url, init) => {
+    seen = init.headers
+    return { status: 403, async text () { return JSON.stringify({ code: 8 }) } }
+  }
+  const result = await mintTutcode({ accessToken: TOKEN, serial: 'SN', region: 'cn', popHeaders, fetchImpl })
+  assert.equal(result.ok, false)
+  assert.equal(seen['x-bbl-app-certification-id'], popHeaders['x-bbl-app-certification-id'])
+  assert.equal(seen['x-bbl-device-security-sign'], popHeaders['x-bbl-device-security-sign'])
 })
 
 test('mintTutcode：网络错误与超时的文案不含 token', async () => {

@@ -327,7 +327,7 @@ test('群聊只读：全局 status 拒绝暂停；用户把自己的群权限调
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
-test('多台打印机：无选择时用合并转发列出每台，回复「1」后给出状态', async () => {
+test('多台打印机：/打印机 状态 不指定时用合并转发一次给全部，每台一段完整状态', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
   try {
     const api = await boot(dir)
@@ -340,53 +340,212 @@ test('多台打印机：无选择时用合并转发列出每台，回复「1」�
     api.__printer.status = { ok: true, stale: false, receivedAt: Date.now(), report: runningReport(), status: null }
 
     await say(api, '/打印机 状态')
-    // 多台未指定 → 合并转发，每台一个节点
+    // 多台未指定 → 合并转发，每台一个节点，节点正文是这一台的整段状态
     const fwd = lastForward(api)
     assert.ok(fwd.call, '多台时应当走合并转发，实际：' + JSON.stringify(api.__onebot.map((c) => c.action)))
     assert.equal(fwd.nodes.length, 2, '应当每台一个节点，实际 ' + fwd.nodes.length)
     assert.match(fwd.text, /X1C/)
     assert.match(fwd.text, /P1S/)
+    // 新模板：直接给状态，不再先反问「你要看哪台」
+    assert.equal((fwd.text.match(/42%/g) || []).length, 2, '两台都要有进度：' + fwd.text)
+    assert.doesNotMatch(fwd.text, /哪一台/, '不该再反问哪一台')
     // 序列号打码，不能给全串
-    assert.match(fwd.text, /0{4,}|•/, '序列号应当打码')
     assert.doesNotMatch(fwd.text, /01S00C000000001/, '不能出现完整序列号')
-    // 每个节点是「编号 + 名字 + 型号/序列号」的结构，点开能一眼认出哪台
+    // 每个节点以打印机名开头，点开能一眼认出哪台
     const first = fwd.nodes[0].data.content
-    assert.match(first, /^1\. /, '第一个节点应当以编号开头：' + first)
-    assert.match(first, /X1C/, '节点里要有型号/名字')
+    assert.match(first, /^X1C/, '第一个节点应当以名字开头：' + first)
     const second = fwd.nodes[1].data.content
-    assert.match(second, /^2\. /, '第二个节点编号应当是 2')
-    assert.match(second, /P1S/)
+    assert.match(second, /^P1S/, '第二个节点应当以名字开头：' + second)
     // 不再往聊天里刷纯文本
     assert.equal(api.__replies.filter((r) => r.text && /有多台打印机/.test(r.text)).length, 0, '不该再用纯文本刷屏')
 
-    // 回「1」照样能选中
-    await say(api, '1')
+    // 指定编号照样能单看一台
+    await say(api, '/打印机 状态 1')
     assert.match(lastText(api), /42%/)
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
-test('多台未指定：合并转发发不出去时退回纯文本清单，仍能按编号选', async () => {
+test('多台未指定：合并转发发不出去时退回纯文本，仍然是每台一段状态', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
   try {
     const api = await boot(dir)
-    await setupUser(api, USER)
-    await loginCloud(api, USER, [
-      { serial: '01S00C000000001', name: 'X1C', model: 'X1C', ip: '192.168.1.60', accessCode: LANCODE },
-      { serial: '01S00C000000002', name: 'P1S', model: 'P1S', ip: '192.168.1.61', accessCode: LANCODE },
-    ])
+    await setupUser(api, USER, {
+      devices: [
+        { serial: '01S00C000000001', name: 'X1C', model: 'X1C', ip: '192.168.1.60', accessCode: LANCODE },
+        { serial: '01S00C000000002', name: 'P1S', model: 'P1S', ip: '192.168.1.61', accessCode: LANCODE },
+      ],
+    })
     api.__printer.status = { ok: true, stale: false, receivedAt: Date.now(), report: runningReport(), status: null }
     // 老宿主：三个 forward 接口都不认
     api.onebot = async (action) => { if (/forward/.test(action)) throw new Error('不支持'); return {} }
 
     await say(api, '/打印机 状态')
     const text = lastText(api)
-    assert.match(text, /有多台打印机/, '应当退回纯文本')
-    assert.match(text, /X1C/)
-    assert.match(text, /P1S/)
+    assert.match(text, /X1C/, '退回文本里也要有第一台')
+    assert.match(text, /P1S/, '退回文本里也要有第二台')
+    assert.match(text, /42%/, '退回文本里也要有状态正文')
     assert.doesNotMatch(text, /01S00C000000001/, '退回文本里序列号也要打码')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
 
-    await say(api, '1')
-    assert.match(lastText(api), /42%/)
+test('/打印机 诊断：单台直接给自检结果，不再回「没听懂」+ 帮助', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir)
+    await setupUser(api, USER)
+    api.__printer.status = { ok: true, stale: false, receivedAt: Date.now(), report: runningReport(), status: null }
+    // 诊断里的「等 prepare」生产上最多等 8 秒；测试里缩短，避免用例跑十几秒
+    api.__bambuTestHooks.tutkReadyDeadlineMs = 30
+
+    await say(api, '/打印机 诊断')
+    const text = lastText(api)
+    assert.doesNotMatch(text, /没听懂/, '诊断必须是真命令：' + text)
+    assert.doesNotMatch(text, /拓竹 · 帮助/, '不该再推帮助页：' + text)
+    assert.match(text, /🔍 诊断/)
+    assert.match(text, /【1】凭据/)
+    assert.match(text, /【2】接口选择/)
+    assert.match(text, /【3】真连一次/)
+    assert.match(text, /收到报文/)
+    assert.match(text, /【4】云画面/)
+    assert.match(text, /tutk_server/)
+    assert.match(text, /开发者模式：/)
+    assert.match(text, /【4\.1】试铸码/)
+    assert.match(text, /dev_version：X1C（来自 机型代号）/)
+    assert.match(text, /【5】配置/)
+    // 诊断只报「有没有」，绝不回显秘密
+    assert.equal(text.includes(CLOUD_TOKEN), false, '诊断里不能出现 token')
+    assert.equal(text.includes(LANCODE), false, '诊断里不能出现访问码')
+    assert.doesNotMatch(text, /01S00C000000001/, '序列号要打码')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('/打印机 诊断：多台不指定时用合并转发，每台一段', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir)
+    await setupUser(api, USER, {
+      devices: [
+        { serial: '01S00C000000001', name: 'X1C', model: 'X1C', ip: '192.168.1.60', accessCode: LANCODE },
+        { serial: '01S00C000000002', name: 'P1S', model: 'P1S', ip: '192.168.1.61', accessCode: LANCODE },
+      ],
+    })
+    api.__printer.status = { ok: true, stale: false, receivedAt: Date.now(), report: runningReport(), status: null }
+
+    await say(api, '/打印机 诊断')
+    const fwd = lastForward(api)
+    assert.ok(fwd.call, '多台诊断应当走合并转发：' + JSON.stringify(api.__onebot.map((c) => c.action)))
+    assert.equal(fwd.nodes.length, 2, '每台一个节点，实际 ' + fwd.nodes.length)
+    assert.equal((fwd.text.match(/【1】凭据/g) || []).length, 2, '两台都要有自检正文：' + fwd.text)
+    assert.match(fwd.text, /X1C/)
+    assert.match(fwd.text, /P1S/)
+    assert.equal(fwd.text.includes(CLOUD_TOKEN), false, '诊断里不能出现 token')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('/打印机 诊断 的别名：自检 / diag', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir)
+    await setupUser(api, USER)
+    api.__printer.status = { ok: true, stale: false, receivedAt: Date.now(), report: runningReport(), status: null }
+    for (const word of ['自检', 'diag', 'doctor']) {
+      await say(api, '/打印机 ' + word)
+      assert.match(lastText(api), /🔍 诊断/, word + ' 应当也走诊断：' + lastText(api))
+    }
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('群聊里 /打印机 诊断 也走诊断，不再推帮助页', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir)
+    await setupUser(api, USER)
+    api.__printer.status = { ok: true, stale: false, receivedAt: Date.now(), report: runningReport(), status: null }
+    await say(api, '/打印机 诊断', { kind: 'group', chatId: 'group:' + GROUP, groupId: GROUP, role: 'member' })
+    const text = lastText(api)
+    assert.match(text, /🔍 诊断/, '群里发诊断也要给自检结果：' + text)
+    assert.doesNotMatch(text, /没听懂/, '不该再回「没听懂」：' + text)
+    assert.doesNotMatch(text, /拓竹 · 帮助/, '不该再推帮助页：' + text)
+    assert.equal(text.includes(CLOUD_TOKEN), false, '群里更不能出现 token')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('回归：多台同型号（CDCP-A1-1/2）的「选哪台」合并转发不再显示代号 N2S，也不重复凭据行', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir)
+    await setupUser(api, USER, {
+      devices: [
+        { serial: '03900A000000334', name: 'CDCP-A1-1', model: 'N2S' },
+        { serial: '03900A000000053', name: 'CDCP-A1-2', model: 'N2S' },
+      ],
+    })
+    // 「灯 开」这种控制命令在多台又没指定时，仍然先列编号让你选（走 choiceForwardNodes）
+    await say(api, '/打印机 灯 开')
+    const fwd = lastForward(api)
+    assert.ok(fwd.call, '多台未指定应当走合并转发：' + JSON.stringify(api.__onebot.map((c) => c.action)))
+    assert.equal(fwd.nodes.length, 2)
+    const first = fwd.nodes[0].data.content
+    assert.match(first, /^1\. CDCP-A1-1/, '节点以编号 + 名字开头：' + first)
+    assert.match(first, /A1/, '型号要显示产品名：' + first)
+    assert.doesNotMatch(fwd.text, /N2S/, '不该再把内部代号丢给用户：' + fwd.text)
+    assert.doesNotMatch(fwd.text, /03900A000000334/, '序列号要打码：' + fwd.text)
+    assert.match(fwd.text, /0390••••334/, '打码后的序列号仍然能区分两台')
+    // 只有一条凭据时不该每台都重复一遍「凭据：Bambu 云账号（…）」
+    assert.doesNotMatch(fwd.text, /凭据：/, '单凭据时不该重复凭据行：' + fwd.text)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('型号显示产品名：库里存的是内部代号 N2S，列表显示 A1，库里保持代号（云端铸码要原值）', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir)
+    await setupUser(api, USER, { devices: [{ serial: '03900A000000334', name: 'CDCP-A1-1', model: 'N2S' }] })
+    // 库里必须保持内部代号：它同时是发给云端 TUTK 铸码接口的 dev_version
+    assert.equal(api.__vault.listBindings(USER)[0].printers[0].model, 'N2S', '存储层保持代号')
+
+    await say(api, '/打印机 列表')
+    const text = lastText(api)
+    assert.match(text, /A1/, '列表要显示产品名：' + text)
+    assert.doesNotMatch(text, /N2S/, '不该把内部代号丢给用户看：' + text)
+
+    await say(api, '/打印机 诊断')
+    const diag = lastText(api)
+    assert.match(diag, /型号 A1（代号 N2S）/, '诊断里两者都写清，方便排查：' + diag)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('同步：老数据里凭据标签上的明文账号就地打码', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir)
+    await setupUser(api, USER)
+    const vault = api.__vault
+    const binding = vault.listBindings(USER)[0]
+    // 模拟老数据：账号明文进了凭据标签
+    await vault.renameBinding(USER, binding.id, 'Bambu 云账号（15289792992）')
+
+    await say(api, '/打印机 同步')
+    const text = lastText(api)
+    assert.match(text, /云端设备已同步/)
+    assert.match(text, /明文账号打码/, '应当顺手把明文账号打码：' + text)
+    assert.equal(vault.listBindings(USER)[0].label, 'Bambu 云账号（152****2992）', '账号必须打码后再存')
+    const raw = await readFile(path.join(dir, 'vault.json'), 'utf8')
+    assert.equal(raw.includes('15289792992'), false, 'vault.json 里不能再有明文账号')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('帮助第 3 页写上「诊断」：用户能自己发现这条命令', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir)
+    await setupUser(api, USER)
+    await say(api, '/打印机 帮助')
+    const fwd = lastForward(api)
+    assert.ok(fwd.call)
+    const page3 = fwd.nodes.map((n) => String(n.data.content)).find((t) => /③ 看状态与简单控制/.test(t))
+    assert.ok(page3, '应当有第 3 页')
+    assert.match(page3, /\/打印机 诊断/)
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
@@ -795,6 +954,214 @@ test('拍照（TUTK 分支）：纯云端设备（无 LAN 地址）→ 真铸码
     assert.equal(all.toLowerCase().includes('authkey'), false, '回复里不能回显 ttcode')
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
+/* ---------------- 2026-11：云端抓帧「前面能出图、后面就不行了」的回归 ---------------- */
+
+/** 造一台纯云端打印机（没有 ip / accessCode，只能走 TUTK）。 */
+const cloudOnly = (serial, name = 'P1S', model = 'P1S') => [{ serial, name, model }]
+
+test('云端抓帧：ipcam.tutk_server 一直是 disable 也照样去起桥（就绪字段只是提前量，不是闸门）', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir, { tutkBridgePath: '/opt/tutk-bridge' })
+    await setupUser(api, USER, { devices: cloudOnly('01S00C000000101') })
+    let bridges = 0
+    api.__bambuTestHooks.probeTutkServer = async () => 'disable'
+    // 生产上第一轮只等 1.5 秒；测试里缩短，避免用例跑很久
+    api.__bambuTestHooks.tutkReadyDeadlineMs = 40
+    api.__bambuTestHooks.captureViaBridge = async () => {
+      bridges += 1
+      return { ok: true, jpeg: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]), via: 'mjpeg' }
+    }
+
+    await say(api, '/打印机 群权限 拍照 开')
+    await say(api, '/打印机 拍照', { kind: 'group', chatId: 'group:' + GROUP, groupId: GROUP, role: 'member' })
+
+    // 回归（v1.1.3 的坑）：把这个字段当成「不许连」的否决权，会让本来能出图的打印机直接卡死。
+    // 它可能是过期的、也可能老固件根本不上报 —— 只能当提前量，不能当闸门。
+    assert.equal(bridges, 1, '就绪字段没变也要真的去试一次')
+    assert.ok(api.__replies.filter((r) => r.image).length, '应当出图：' + lastText(api))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('云端抓帧：失败文案里要带「当时 ipcam.tutk_server 是什么」，好判断是不是抢跑', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir, { tutkBridgePath: '/opt/tutk-bridge' })
+    await setupUser(api, USER, { devices: cloudOnly('01S00C000000108') })
+    api.__bambuTestHooks.probeTutkServer = async () => 'disable'
+    api.__bambuTestHooks.tutkReadyDeadlineMs = 20
+    api.__bambuTestHooks.captureViaBridge = async () => ({ ok: false, code: 'TUTK_OPEN_FAILED', error: '云端画面连不上打印机（Bambu_Open 失败）' })
+
+    await say(api, '/打印机 群权限 拍照 开')
+    await say(api, '/打印机 拍照', { kind: 'group', chatId: 'group:' + GROUP, groupId: GROUP, role: 'member' })
+
+    const text = lastText(api)
+    assert.match(text, /ipcam\.tutk_server 还是 disable/, '要写出当时看到的状态：' + text)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('云端抓帧：采集窗口跟着 tutkTimeoutMs 走（别为了快把它调小，短窗口会只剩没有 SPS/PPS 的中间帧）', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir, { tutkBridgePath: '/opt/tutk-bridge', tutkTimeoutMs: 20000 })
+    await setupUser(api, USER, { devices: cloudOnly('01S00C000000102') })
+    api.__bambuTestHooks.probeTutkServer = async () => 'enable'
+    let asked = null
+    api.__bambuTestHooks.captureViaBridge = async (opts) => {
+      asked = opts
+      return { ok: true, jpeg: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]), via: 'h264' }
+    }
+
+    await say(api, '/打印机 群权限 拍照 开')
+    await say(api, '/打印机 拍照', { kind: 'group', chatId: 'group:' + GROUP, groupId: GROUP, role: 'member' })
+
+    assert.ok(asked, '就绪后应当起桥')
+    assert.equal(asked.seconds, 20, '默认 tutkTimeoutMs=20000 → 采集窗口 20 秒（和改动前一致）')
+    assert.equal(asked.timeoutMs >= 45000, true, '要给桥留出它自己的 Open/Start 预算，宁可多等也不要 SIGKILL')
+    assert.ok(api.__replies.filter((r) => r.image).length, '应当出图：' + lastText(api))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('云端抓帧：第一次抢跑失败 → 重新铸一张新 ttcode 再来一次（绝不复用旧 URL）', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir, { tutkBridgePath: '/opt/tutk-bridge' })
+    await setupUser(api, USER, { devices: cloudOnly('01S00C000000103') })
+    let mintSeq = 0
+    const urls = []
+    api.__bambuTestHooks.mintTutcode = async () => {
+      mintSeq += 1
+      const uid = 'TUTKUID' + String(mintSeq).padStart(11, '0')
+      const url = 'bambu:///tutk?uid=' + uid + '&authkey=AUTH&passwd=PASS&region=us'
+      urls.push(url)
+      return { ok: true, uid, authkey: 'AUTH', passwd: 'PASS', region: 'us', url }
+    }
+    api.__bambuTestHooks.probeTutkServer = async () => 'enable'
+    const attempts = []
+    api.__bambuTestHooks.captureViaBridge = async (opts) => {
+      attempts.push(opts.url)
+      if (attempts.length === 1) {
+        return { ok: false, code: 'TUTK_OPEN_FAILED', error: '云端画面连不上打印机（Bambu_Open 失败）：ttcode 刚铸好、打印机还没就绪，或打印机离线。' }
+      }
+      return { ok: true, jpeg: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]), via: 'h264' }
+    }
+
+    await say(api, '/打印机 群权限 拍照 开')
+    await say(api, '/打印机 拍照', { kind: 'group', chatId: 'group:' + GROUP, groupId: GROUP, role: 'member' })
+
+    assert.equal(attempts.length, 2, 'Open 失败应当重试一次')
+    assert.equal(urls.length, 2, '每次尝试都要重新铸码')
+    assert.notEqual(attempts[0], attempts[1], 'ttcode 一次性：两次尝试必须用不同的 URL')
+    assert.ok(api.__replies.filter((r) => r.image).length, '第二次应当出图：' + lastText(api))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('云端抓帧：桥超时不再立刻重试（会话还占着，立刻重试只会再撞一次）', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir, { tutkBridgePath: '/opt/tutk-bridge' })
+    await setupUser(api, USER, { devices: cloudOnly('01S00C000000104') })
+    const mint = api.__tutkMint
+    const before = mint.count
+    let bridges = 0
+    api.__bambuTestHooks.probeTutkServer = async () => 'enable'
+    api.__bambuTestHooks.captureViaBridge = async () => { bridges += 1; return { ok: false, code: 'TIMEOUT', error: 'TUTK 桥超时（48000ms）' } }
+
+    await say(api, '/打印机 群权限 拍照 开')
+    await say(api, '/打印机 拍照', { kind: 'group', chatId: 'group:' + GROUP, groupId: GROUP, role: 'member' })
+
+    assert.equal(bridges, 1, '超时后不该马上再来一次')
+    assert.equal(mint.count, before + 1, '也不该多铸一次码')
+    assert.match(lastText(api), /超时|等一会儿/, '要告诉用户等一会儿：' + lastText(api))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('云端抓帧：缺 BambuSource 库不重试，直接说要放哪个文件', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir, { tutkBridgePath: '/opt/tutk-bridge' })
+    await setupUser(api, USER, { devices: cloudOnly('01S00C000000105') })
+    const mint = api.__tutkMint
+    const before = mint.count
+    let bridges = 0
+    api.__bambuTestHooks.probeTutkServer = async () => 'enable'
+    api.__bambuTestHooks.captureViaBridge = async () => { bridges += 1; return { ok: false, code: 'NO_BAMBUSOURCE', error: '没有找到 BambuSource 库（云端画面要用它）。' } }
+
+    await say(api, '/打印机 群权限 拍照 开')
+    await say(api, '/打印机 拍照', { kind: 'group', chatId: 'group:' + GROUP, groupId: GROUP, role: 'member' })
+
+    assert.equal(bridges, 1, '缺库再试也没用')
+    assert.equal(mint.count, before + 1)
+    assert.match(lastText(api), /BambuSource/, '要指出缺的是什么：' + lastText(api))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('云端抓帧：同一台打印机串行 —— 两次拍照不会同时开两个会话', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir, { tutkBridgePath: '/opt/tutk-bridge' })
+    await setupUser(api, USER, { devices: cloudOnly('01S00C000000106') })
+    api.__bambuTestHooks.probeTutkServer = async () => 'enable'
+    let live = 0
+    let peak = 0
+    api.__bambuTestHooks.captureViaBridge = async () => {
+      live += 1
+      peak = Math.max(peak, live)
+      await new Promise((r) => setTimeout(r, 25))
+      live -= 1
+      return { ok: true, jpeg: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]), via: 'mjpeg' }
+    }
+
+    await say(api, '/打印机 群权限 拍照 开')
+    const chat = { kind: 'group', chatId: 'group:' + GROUP, groupId: GROUP, role: 'member' }
+    await Promise.all([say(api, '/打印机 拍照', chat), say(api, '/打印机 拍照', chat)])
+
+    assert.equal(peak, 1, '同一台打印机的两次抓帧必须排队，不能同时开两个 TUTK 会话')
+    assert.equal(api.__replies.filter((r) => r.image).length, 2, '两张都该出图')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('拍照顺序固定局域网优先：就算接口选的是「云端」也不该绕远路去走 TUTK', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    // 回归：v1.1.3 让「接口=云端」优先走云画面，把本来走局域网能出图的打印机推去又慢又容易失败的路
+    const api = await boot(dir, { tutkBridgePath: '/opt/tutk-bridge', ownerInterface: 'cloud' })
+    await setupUser(api, USER, { devices: [{ serial: '01S00C000000107', name: 'X1C', model: 'X1C', ip: '192.168.1.61', accessCode: LANCODE }] })
+    api.__bambuTestHooks.learnCameraCert = async () => ({ ok: true, pem: 'PEM', fingerprint256: 'a'.repeat(64) })
+    api.__bambuTestHooks.probeTutkServer = async () => 'enable'
+    let bridges = 0
+    api.__bambuTestHooks.captureViaBridge = async () => { bridges += 1; return { ok: true, jpeg: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]), via: 'mjpeg' } }
+    const capture = api.__capture
+    const before = capture.count
+
+    await say(api, '/打印机 群权限 拍照 开')
+    await say(api, '/打印机 拍照', { kind: 'group', chatId: 'group:' + GROUP, groupId: GROUP, role: 'member' })
+
+    assert.equal(capture.count, before + 1, '有局域网地址就该直接走局域网')
+    assert.equal(bridges, 0, '局域网成功时不该去碰云画面')
+    assert.ok(api.__replies.filter((r) => r.image).length, '应当出图：' + lastText(api))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('拍照：局域网不通才回退云端（这是唯一的「切换」）', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
+  try {
+    const api = await boot(dir, { tutkBridgePath: '/opt/tutk-bridge' })
+    await setupUser(api, USER, { devices: [{ serial: '01S00C000000109', name: 'X1C', model: 'X1C', ip: '192.168.1.62', accessCode: LANCODE }] })
+    // 摄像头证书学不到 → 局域网这条路走不通，只能回退云端
+    api.__bambuTestHooks.learnCameraCert = async () => ({ ok: false, code: 'TLS_NO_CERT', error: '端口 6000 没回证书' })
+    api.__bambuTestHooks.probeTutkServer = async () => 'enable'
+    let bridges = 0
+    api.__bambuTestHooks.captureViaBridge = async () => { bridges += 1; return { ok: true, jpeg: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]), via: 'mjpeg' } }
+
+    await say(api, '/打印机 群权限 拍照 开')
+    await say(api, '/打印机 拍照', { kind: 'group', chatId: 'group:' + GROUP, groupId: GROUP, role: 'member' })
+
+    assert.equal(bridges, 1, '局域网不通才该回退云端')
+    assert.ok(api.__replies.filter((r) => r.image).length, '应当出图：' + lastText(api))
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
 test('回复里不再出现撤回相关文案，也不再调 delete_msg', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'bambu-int-'))
   try {

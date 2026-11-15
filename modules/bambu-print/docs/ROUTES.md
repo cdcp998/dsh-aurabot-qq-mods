@@ -184,7 +184,7 @@
 | `selectedTtlMinutes` | 10 | 1~60 分钟 |
 | `tutkBridgePath` | 空 | 留空用自带桥 |
 | `tutkLibPath` | 空 | 留空按设置/环境变量/桥同目录找库 |
-| `tutkTimeoutMs` | 20000 | 3000~60000 毫秒 |
+| `tutkTimeoutMs` | 20000 | 3000~60000 毫秒（= 抓帧桥的采集窗口） |
 | `enrollBaseUrl` | 空 | 留空用内置 GitHub Pages |
 | `enrollTtlMinutes` | 60 | 1~1440 分钟 |
 | `enrollMaxTtlMinutes` | 1440 | 1~1440 分钟，且不低于 `enrollTtlMinutes` |
@@ -644,6 +644,17 @@
 3. **纯局域网绑定失败不会回退云端**，直接报 `NO_LAN` 或证书错误；
 4. 两条都不通 → 如实报缺什么（token / 桥 / BambuSource / ffmpeg / 超时）。
 
+**顺序固定局域网优先**：接口选成「云端」也不会让拍照绕远路 —— 能直连就别绕云。只有局域网这条路真的走不通才用云端。
+
+**云端这一路的顺序**：
+
+1. 铸一次 ttcode（**一次性凭据**，每次尝试都要重新铸）；
+2. **第一轮直接起桥，不做任何等待**（和 v1.1.2 一致）。别在这里加「先等 `ipcam.tutk_server`」的闸门：这个字段可能不上报、也可能是过期值，拿它当否决权会把本来能出图的打印机直接卡死；
+3. 采集窗口 = `tutkTimeoutMs`（默认 20 秒）。**别为了快把它调小**：窗口太短会只剩没有 SPS/PPS 的中间帧；
+4. 失败按类别处理：`TUTK_OPEN_FAILED` / `TUTK_START_FAILED` / `NO_SAMPLES` 这类**重新铸码再试一次**，这一次才给最多 5 秒等打印机就绪；`TIMEOUT` **不重试**（桥是被中止的，打印机那边的画面会话还占着，立刻重试只会再撞一次）；缺库 / 哈希不对不重试。
+
+同一个打印机同时只跑一个抓帧（`:6000` 只接受 2 路并发，云端一次也只该开一个 TUTK 会话）。
+
 **大小边界**：局域网单帧上限 8MB（`MAX_FRAME_BYTES`）；TUTK 桥样本上限 16MB（`BRIDGE_MAX_BYTES`），桥内部自己写文件的上限是 64MB；接口不做二次压缩，也没有老文档说的「1.6MB 上限」。
 
 **会被拒绝**：
@@ -654,7 +665,8 @@
 - 没有云端 token → `NO_TOKEN` / `LOCKED`；
 - 没有抓帧桥 → `NO_TUTK_TOOL`；
 - 没有 BambuSource → `NO_BAMBUSOURCE`；
-- 桥失败/超时/空样本 → `BRIDGE_FAILED` / `TIMEOUT` / `EMPTY_DUMP`；
+- 桥按退出码分类 → `TUTK_CREATE_FAILED` / `TUTK_OPEN_FAILED` / `TUTK_START_FAILED` / `DUMP_FAILED` / `NO_SAMPLES`；
+- 桥起不来 / 超时 / 空样本 → `BRIDGE_FAILED` / `TIMEOUT` / `EMPTY_DUMP`；
 - H.264 需要 ffmpeg 但没装 → `NO_FFMPEG` / `FFMPEG_FAILED`。
 
 **注意**：这条路由只列自己名下的绑定，不列别人授权给他的打印机；聊天里的「拍照」是另一条路径，会算上授权。
@@ -984,6 +996,9 @@
 | `RTSPS_CERT_MISMATCH` | RTSPS 拍照 | :322 证书和固定值不一致 |
 | `NO_TUTK_TOOL` | 云端拍照 | 没有可用的抓帧桥 |
 | `NO_BAMBUSOURCE` | 云端拍照 | 缺 BambuSource 库 |
+| `TUTK_NOT_READY` | 云端拍照 | 铸码成功但打印机没把 TUTK 服务端打开（`ipcam.tutk_server` 仍是 `disable`），这次没去连 |
+| `TUTK_CREATE_FAILED` / `TUTK_OPEN_FAILED` / `TUTK_START_FAILED` | 云端拍照 | 桥的 4/5/6 退出码：建会话失败 / 连不上 / 没能开始取流 |
+| `NO_SAMPLES` / `DUMP_FAILED` | 云端拍照 | 桥的 8/7 退出码：采集窗口里没拿到样本 / 写不了样本文件 |
 | `BRIDGE_FAILED` / `BRIDGE_HASH_MISMATCH` / `BRIDGE_UNREADABLE` | 云端拍照 | 桥启动失败/哈希不对/读不了 |
 | `TIMEOUT` | 云端拍照/登录 | 等超时 |
 | `EMPTY_DUMP` | 云端拍照 | 桥没拿到画面（云画面没开/ttcode 过期/库版本不对） |

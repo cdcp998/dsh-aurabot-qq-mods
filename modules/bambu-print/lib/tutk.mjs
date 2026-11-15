@@ -15,6 +15,8 @@
 //   * URL 只从 0600 临时文件的路径传给桥，进程列表里看不到秘密。
 
 import { REGIONS, regionOf } from './cloud.mjs'
+import { constants, createPrivateKey, createPublicKey, privateEncrypt, X509Certificate } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 
 export const TUTK_DEFAULT_TIMEOUT_MS = 20000
 export const TUTK_MAX_TIMEOUT_MS = 60000
@@ -90,6 +92,67 @@ function describeHttp (status) {
 }
 
 /**
+ * 根据调用方本地提供的 app leaf + 配对 RSA 私钥构造 HTTP PoP 头。
+ *
+ * 不获取、不提取、不持久化私钥。本函数只读明确配置的两个 PEM 文件；路径为空表示
+ * 未配置 PoP（为旧行为兼容返回空 headers），只配置一半或证书/私钥不匹配则 fail-closed。
+ * Windows leaf 还要求调用方提供真实 executable-info JSON；绝不伪造。
+ *
+ * @returns {Promise<{ok:true,configured:boolean,headers:object}|{ok:false,code:string,error:string}>}
+ */
+export async function buildTutkPoPHeaders (opts = {}) {
+  const certPath = String(opts.certPath || '').trim()
+  const keyPath = String(opts.keyPath || '').trim()
+  if (!certPath && !keyPath) return { ok: true, configured: false, headers: {} }
+  if (!certPath || !keyPath) return { ok: false, code: 'POP_CONFIG_INCOMPLETE', error: '云端 PoP 必须同时配置 app leaf 证书和匹配的 RSA 私钥文件。' }
+
+  const osType = String(opts.osType || 'linux').trim().toLowerCase()
+  if (!['linux', 'windows'].includes(osType)) return { ok: false, code: 'POP_OS_INVALID', error: 'PoP 客户端平台只能是 linux 或 windows，且必须和 app leaf 所属平台匹配。' }
+
+  try {
+    const [certPem, keyPem] = await Promise.all([readFile(certPath, 'utf8'), readFile(keyPath, 'utf8')])
+    const cert = new X509Certificate(certPem)
+    const key = createPrivateKey(keyPem)
+    if (key.asymmetricKeyType !== 'rsa') return { ok: false, code: 'POP_KEY_INVALID', error: 'TUTK PoP 私钥必须是 RSA PEM 私钥。' }
+    const certPublic = cert.publicKey.export({ type: 'spki', format: 'der' })
+    const keyPublic = createPublicKey(key).export({ type: 'spki', format: 'der' })
+    if (!Buffer.from(certPublic).equals(Buffer.from(keyPublic))) return { ok: false, code: 'POP_KEY_MISMATCH', error: 'TUTK app leaf 证书和私钥不匹配。' }
+
+    let executableInfo = '{}'
+    if (osType === 'windows') {
+      const infoPath = String(opts.executableInfoPath || '').trim()
+      if (!infoPath) return { ok: false, code: 'POP_EXEC_INFO_REQUIRED', error: 'Windows app leaf 需要对应 Bambu Studio 可执行文件的真实 executable-info JSON；不能用 {} 代替。' }
+      executableInfo = await readFile(infoPath, 'utf8')
+      const parsed = JSON.parse(executableInfo)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Object.keys(parsed).length) {
+        return { ok: false, code: 'POP_EXEC_INFO_INVALID', error: 'Windows executable-info 必须是非空 JSON 对象。' }
+      }
+    }
+
+    const timestamp = String(Math.trunc(typeof opts.now === 'function' ? opts.now() : Date.now()))
+    if (!/^\d{13}$/.test(timestamp)) return { ok: false, code: 'POP_TIMESTAMP_INVALID', error: 'PoP 系统时间必须是有效的 13 位毫秒时间戳。' }
+    // Bambu HTTP PoP 是 RSA PKCS#1 v1.5 raw private operation over the timestamp bytes (无哈希)。
+    const signature = privateEncrypt({ key, padding: constants.RSA_PKCS1_PADDING }, Buffer.from(timestamp, 'utf8'))
+    const serial = String(cert.serialNumber || '').replace(/:/g, '').toLowerCase()
+    const issuer = String(cert.issuer || '').trim()
+    if (!serial || !issuer) return { ok: false, code: 'POP_CERT_INVALID', error: 'TUTK app leaf 缺少 issuer 或 serial。' }
+    return {
+      ok: true,
+      configured: true,
+      headers: {
+        'X-BBL-OS-Type': osType,
+        'X-BBL-Executable-info': executableInfo,
+        'x-bbl-app-certification-id': issuer + ':' + serial,
+        'x-bbl-device-security-sign': signature.toString('base64'),
+      },
+    }
+  } catch {
+    // 不把路径、PEM、key parse 错误带到聊天/日志。
+    return { ok: false, code: 'POP_CREDENTIALS_INVALID', error: '读取或校验 TUTK PoP 文件失败；请确认 app leaf、RSA 私钥和平台配置来自同一套合法凭据。' }
+  }
+}
+
+/**
  * 铸一个 TUTK 会话（POST /v1/iot-service/api/user/ttcode）。
  * @param {{accessToken:string, uid?:string, region?:string, serial:string, devVersion?:string,
  *   protocols?:string[], fetchImpl?:Function, timeoutMs?:number, apiBase?:string}} opts
@@ -118,6 +181,7 @@ export async function mintTutcode (opts = {}) {
         'Content-Type': 'application/json',
         Accept: 'application/json',
         ...CLIENT_HEADERS,
+        ...(opts.popHeaders && typeof opts.popHeaders === 'object' ? opts.popHeaders : {}),
       },
       body: JSON.stringify({ dev_id: serial, dev_version: text(opts.devVersion, 40), protocols }),
       signal: AbortSignal.timeout(timeoutMs),
@@ -131,7 +195,8 @@ export async function mintTutcode (opts = {}) {
   let bodyText = ''
   try { bodyText = typeof res.text === 'function' ? await res.text() : '' } catch { bodyText = '' }
   if (!res || typeof res.status !== 'number' || !(res.status >= 200 && res.status < 300)) {
-    return { ok: false, code: 'HTTP', error: describeHttp(res && res.status) }
+    const status = res && typeof res.status === 'number' ? res.status : 0
+    return { ok: false, code: 'HTTP', status, error: describeHttp(status) }
   }
   let data
   try { data = JSON.parse(bodyText || 'null') } catch { return { ok: false, code: 'BAD_JSON', error: '云端铸码返回了无法解析的数据' } }

@@ -2,7 +2,7 @@
 
 给改代码的人看的内部说明。想装、想用，先看 [README.md](../README.md)；登录网页怎么走，看 [ENROLL.md](ENROLL.md)；信封格式，看 [ENVELOPE.md](ENVELOPE.md)。
 
-模块声明在 [module.json](../module.json)：id 是 `bambu-print`，名字「拓竹」，版本 1.1.1，api 1，minPluginVersion 1.2.0，能力是 network / filesystem / process / plugin-config / plugin-internals。代码只 import `node:` 内置模块和仓库里的相对路径，没有第三方依赖。
+模块声明在 [module.json](../module.json)：id 是 `bambu-print`，名字「拓竹」，版本 1.1.3，api 1，minPluginVersion 1.2.0，能力是 network / filesystem / process / plugin-config / plugin-internals。代码只 import `node:` 内置模块和仓库里的相对路径，没有第三方依赖。
 
 三句话先记住：
 
@@ -108,14 +108,21 @@ audit() 记一行 → api.reply() / 合并转发 / 图片
 - **命令负载** `printer.buildCommand()`：`pause` / `resume` / `stop`、`light`（`ledctrl` 的 `chamber_light`）、`speed`（`print_speed` 1~4）、`temperature`（`gcode_line` 发 `M140` / `M104`）、`gcode`、`home`（`G28`）、`pushall`。
 - **选接口** `endpointOf()`：非主人只能云端；主人按「自己的偏好 > `defaultInterface`」选，`auto` 是有云端凭据就云端；`ownerLocalAllowed=false` 时连主人也强制云端。被授权的打印机按「和绑定者同等」处理，否则主人绑的局域网打印机一授权出去就不能用。
 - **抓帧** `lib/camera.mjs`：6000 是「80 字节认证包 + 16 字节帧头 + JPEG」，只接受 JPEG，单帧上限 8MB；322 是 H.264，必须借本机 ffmpeg 截一帧（默认超时 20 秒，上层传 15 秒）。
-- **云端画面** `lib/tutk.mjs` + `lib/tutk-bridge.mjs`：先用 token 铸 ttcode，把 `bambu:///tutk?...` 写进 0600 临时文件（不放进命令行参数），交给 `assets/tutk-bridge` 里的小 C 程序；它运行时加载 BambuSource 库，H.264 再交给 ffmpeg。库可以通过面板下载，默认落在数据目录的 `bambusource/`。打洞失败时会走 ThroughTek 的公网中继，公开资料记作 :3478；这一条不在本仓库代码里，属于桥和厂商库的行为（未确认）。
+- **云端画面** `lib/tutk.mjs` + `lib/tutk-session.mjs` + `lib/tutk-bridge.mjs`：先用 token 铸 ttcode，把 `bambu:///tutk?...` 写进 0600 临时文件（不放进命令行参数），交给 `assets/tutk-bridge` 里的小 C 程序；它运行时加载 BambuSource 库，H.264 再交给 ffmpeg。库可以通过面板下载，默认落在数据目录的 `bambusource/`。打洞失败时会走 ThroughTek 的公网中继，公开资料记作 :3478；这一条不在本仓库代码里，属于桥和厂商库的行为（未确认）。
+  - 分工：`tutk.mjs` 只管铸码；`tutk-session.mjs` 放纯函数（读 `ipcam.tutk_server`、轮询就绪、串行闸门、退出码归类）；`tutk-bridge.mjs` 管进程、临时文件、超时；编排在 `index.mjs` 的 `cloudSnapshot()`。
+  - **ttcode 一次性**：每次尝试都重新铸，绝不复用旧 URL。抓帧最多 2 轮。
+  - **采集窗口 = `tutkTimeoutMs`（默认 20 秒）**。别调小：窗口太短会只剩没有 SPS/PPS 的中间帧。
+  - **第一轮不等待任何「就绪」字段**。`ipcam.tutk_server` 只在**重试**时用来给最多 5 秒提前量；把它当闸门会卡死本来能出图的打印机（v1.1.3 的回归）。
+  - **不许 SIGKILL 抓帧桥**：桥被杀就不会走 `Bambu_Close` / `Bambu_Destroy`，打印机的画面 worker 会被占住 25~56 秒（OBN issue #100）。所以桥的超时是「采集窗口 + 45 秒」；真超时了也不自动重试。
+  - 同一台打印机同时只跑一个抓帧（`createSerialGate`）。拍照永远局域网优先。
 - **发现** `lib/discover.mjs`：往 `239.255.255.250:1990` 发 SSDP 探测，打印机在 UDP 2021 回包。只拿到序列号、IP、名字、型号、信号，访问码不会广播。
 
 ### 2.4 界面：把结果变成一句话
 
 **为什么需要它**：同一个事实要在聊天、面板、网页三个地方出现，三处必须一个口径；否则用户看到的就是「按钮说一套、机器人做一套」。
 
-- **聊天**：`handleCommand()` 一条命令一个 `if`，参数解析很土但直白。帮助固定 6 页（主人多看第 7 页「局域网」），用合并转发一次发完；宿主不支持就退回分页纯文本。多台打印机也用合并转发列，回复编号照样能选。
+- **聊天**：`handleCommand()` 一条命令一个 `if`，参数解析很土但直白。帮助固定 6 页（主人多看第 7 页「局域网」），用合并转发一次发完；宿主不支持就退回分页纯文本。多台打印机不指定时，`状态` 和 `诊断` 把每台各排一段塞进一张合并转发（`multiForwardNodes`），其它命令才用「先列编号让你选」的 `choiceForwardNodes`。
+- **型号口径**：云端 `dev_model_name` 是产品名（A1 / P1S），`dev_product_name` 常是内部代号（N2S / C12）。**存储层保留原值**，因为同一个 `model` 还会当 `dev_version` 发给云端的 TUTK 铸码接口（`lib/tutk.mjs`），改成产品名会让铸码对不上。翻译只发生在显示层：`prettyModel()`（`lib/status.mjs`）把代号翻成产品名，未知代号原样返回，绝不猜；`/打印机 诊断` 里两个都写出来，方便排查。
 - **自然语言**：注册了一个 `bambu_printer` 工具，只在消息里明确提到打印机时才接管；工具不下发停止（停止必须本人用命令二次确认）。
 - **面板** `panel.js`：6 个页签，总览 / 登录信封 / 局域网绑定 / 设置 / 审计 / 帮助。设置页不自己维护表单规则，从 `/overview.rules` 读第 6 节那张表；改值只进草稿，落盘靠宿主页面底部的「保存设置」。
 - **面板接口**：清单和错误码见 [ROUTES.md](ROUTES.md)。共同约定是只回元数据：QQ 打码、token 掩码、序列号打码、IP 打码；只有「操作者是谁」给完整 QQ，因为面板跑在本机主人自己的浏览器里，打码了反而认不出人。没有导出 token / 访问码的接口。
@@ -251,7 +258,7 @@ audit() 记一行 → api.reply() / 合并转发 / 图片
 | `selectedTtlMinutes` | 整数 | 10 | 1~60 | 群里选过打印机后记多久 |
 | `tutkBridgePath` | 文本 | 空 | 绝对路径或空 | 换一个抓帧桥 |
 | `tutkLibPath` | 文本 | 空 | 文件路径或空 | BambuSource 库在哪 |
-| `tutkTimeoutMs` | 整数 | 20000 | 3000~60000 | 云端抓一帧的毫秒数 |
+| `tutkTimeoutMs` | 整数 | 20000 | 3000~60000 | 云端抓一帧最长等多久（= 抓帧桥的采集窗口） |
 | `enrollBaseUrl` | 文本 | 空 | http(s) 地址，长度小于 300 | 登录网页前缀 |
 | `enrollTtlMinutes` | 整数 | 60 | 1~1440 | 只用于展示「建议生存时间」 |
 | `enrollMaxTtlMinutes` | 整数 | 1440 | 1~1440 | 服务端接受的信封上限 |
@@ -280,6 +287,7 @@ audit() 记一行 → api.reply() / 合并转发 / 图片
 | `lib/cloud.mjs` | 区域表、云端设备列表 |
 | `lib/cloud-auth.mjs` | 云端账号登录、验证码、两步验证 |
 | `lib/tutk.mjs` | 铸 ttcode、拼 `bambu://` URL |
+| `lib/tutk-session.mjs` | 读 `ipcam.tutk_server`、等就绪、串行闸门、退出码归类 |
 | `lib/tutk-bridge.mjs` | 调抓帧桥、临时文件、超时 |
 | `lib/tutk-lib.mjs` | 下载并放置 BambuSource 库 |
 | `lib/discover.mjs` | 局域网 SSDP 发现 |

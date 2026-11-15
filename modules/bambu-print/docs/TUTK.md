@@ -10,16 +10,40 @@
 2. 如果这台打印机有局域网 IP 和访问码，先走局域网：A1 / A1 mini / P1P / P1S 抓 `:6000` 的 MJPEG；X1 / H2 / P2S / X2D 抓 `:322` 的 RTSPS（需要本机 `ffmpeg`）。
 3. 局域网走不通、或这台只有云端绑定，才走云端画面：用**这台打印机所属用户**的云端 token，向 Bambu 云端换一个一次性的 TUTK 凭据（`ttcode`）。
 4. Node 把凭据拼成 `bambu:///tutk?uid=…&authkey=…&passwd=…&region=…`，写进一个权限 **0600** 的临时文件。
-5. Node 启动模块自带的抓帧桥，参数里只有临时文件路径，**没有 URL、没有密码**：
+5. Node 启动模块自带的抓帧桥，参数里只有临时文件路径，**没有 URL、没有密码**（`--seconds` 就是采集窗口，默认 20 秒，由设置 `tutkTimeoutMs` 决定）：
 
    ```text
    bambu-tutk-bridge --url-file <临时目录>/url.txt --dump <临时目录>/samples.bin --seconds 20
    ```
-6. 桥在运行时加载 BambuSource 库，按顺序调 `Bambu_Create → Bambu_Open → Bambu_StartStream → Bambu_ReadSample`，把拿到的样本写进 `samples.bin`。
-7. 样本如果是 MJPEG，直接用；如果是 H.264 Annex-B，交给本机 `ffmpeg` 解一帧 JPEG。
-8. 不管成功失败，临时目录（URL 文件 + 样本）递归删掉；Node 只把 JPEG 返回给发起拍照的人。
+7. 桥在运行时加载 BambuSource 库，按顺序调 `Bambu_Create → Bambu_Open → Bambu_StartStream → Bambu_ReadSample`，把拿到的样本写进 `samples.bin`。
+8. 样本如果是 MJPEG，直接用；如果是 H.264 Annex-B，交给本机 `ffmpeg` 解一帧 JPEG。
+9. 不管成功失败，临时目录（URL 文件 + 样本）递归删掉；Node 只把 JPEG 返回给发起拍照的人。
 
-**顺序很重要**：局域网优先，云端 TUTK 只是回退。纯局域网绑定（`mode !== "cloud"`）失败时**不会**偷偷走云端，会直接说「局域网拍不了」。
+**顺序很重要**：局域网优先，云端 TUTK 只是回退。纯局域网绑定（`mode !== "cloud"`）失败时**不会**偷偷走云端，会直接说「局域网拍不了」。接口选成「云端」**不会**让拍照绕远路 —— 局域网能出图就直接用局域网。
+
+## 为什么以前「前面能出图、后面就不行了」
+
+2026-11 查出来的三条原因，都能在上游 OBN 的逆向文档里找到出处：
+
+1. **铸码 ≠ 就绪，而以前是铸完码立刻起桥。**
+   `research/08.11-camera.md` §8.11.2 的 "Readiness"：打印机要先收到云端推的 `liveview.prepare`、
+   把 `ipcam.tutk_server` 翻成 `"enable"`，才接受 TUTK 会话；`research/06.07-tutk.md` §6.7.1：
+   "**sessions opened before that fail**"。以前撞上打印机还开着的旧窗口（窗口约 **9~10 分钟**才关）
+   就出图，窗口一关就必然抢跑失败 —— 这正是「前面可以正常获取图片、后面就不行了」。
+2. **ttcode 是一次性的。** 同一个 `bambu:///tutk?uid=…` 失败后再拿去重试没有意义，必须重新铸码。
+3. **桥被 SIGKILL 就不走 `Bambu_Close` / `Bambu_Destroy`。** 上游 issue #100 的实测：不补关闭包时
+   打印机的 `tutk_server` worker 会占住 **25~56 秒**，补上之后重连只要 0.9~2.5 秒。以前桥的超时
+   比它自己的 Open/Start 预算还短，一抢跑就超时被杀，于是「一次失败之后次次失败」。
+
+现在的做法：
+
+- **第一轮和以前完全一样**：铸完码立刻起桥，不额外等待。**别在第一轮加任何「先等某个字段」的闸门** ——
+  `ipcam.tutk_server` 可能不上报、也可能是过期值，拿它当否决权会把本来能出图的打印机直接卡死
+  （v1.1.3 就是这么回归的，已改回）。
+- **失败了才重试**：重新铸一张新 ttcode，**这次**才给最多 5 秒等 `ipcam.tutk_server` 翻成 `enable`，
+  然后再起桥。重试时才值得等，因为那时抢跑的可能性最大。
+- **桥的超时给到「采集窗口 + 45 秒」**，宁可多等也不 SIGKILL；真超时了不再立刻重试。
+- 同一台打印机同时只跑一个抓帧。
 
 ## 为什么不能纯 Node 实现
 
@@ -105,9 +129,9 @@ ffmpeg -hide_banner -loglevel error -y -f h264 -i samples.bin -frames:v 1 -f ima
 
 ffmpeg 这一步自己的超时是 `30000` 毫秒。
 
-- `--seconds` 的来源：设置 `tutkTimeoutMs`（`3000~60000` 毫秒，默认 `20000`）÷ 1000，取整后至少 2 秒；桥端再夹到 `2~60` 秒。默认 20 秒。
-- 桥进程总超时是 `tutkTimeoutMs + 20000` 毫秒（默认 40 秒；最大 80 秒）。`captureViaBridge()` 内部还会再夹到 `5000~120000` 毫秒。
-- 桥连接打印机时自己另有 **20 秒** 的 `Bambu_Open` 预算和 **20 秒** 的 `StartStream` 预算；这两个数字在 C 源码里写死，不受 `tutkTimeoutMs` 控制。
+- `--seconds`（采集窗口）= `tutkTimeoutMs` ÷ 1000（默认 **20 秒**，夹在 2~60 秒）。**别为了快把它调小**：p2p 打洞 + 首帧实测要 1.3~2.6 秒，窗口太短会只剩没有 SPS/PPS 的中间帧，ffmpeg 直接解不出图。
+- 桥进程超时是 **采集窗口 + 45 秒**（默认 65 秒）。这个数**故意给得很宽**：桥自己还有 20 秒 `Bambu_Open` + 20 秒 `StartStream` 的预算，而**被杀掉的桥不会走 `Bambu_Close` / `Bambu_Destroy`**，打印机的画面 worker 会被占住 25~56 秒（OBN issue #100）。宁可多等，也不要 SIGKILL。
+- 等就绪只在**重试**时发生，上限 **5 秒**；第一轮不等待。老固件不报 `ipcam.tutk_server` 时只等一小段缓冲（0.5 秒）就放行。
 
 ### 4. 老桥/自定义桥的回退
 
@@ -197,7 +221,11 @@ Release 信息本身走 `https://api.github.com/repos/ClusterM/open-bamboo-netwo
 | `NO_TOKEN` / `LOCKED` | 「这台打印机没有云端 token…」/「云端画面需要这台打印机的 token，但绑定者现在没解锁…」 | 绑定里没有 token，或取 token 时绑定者的会话锁着（让他发一条打印机命令就会自动恢复） |
 | 铸码错误 | 「云画面铸码失败：…」 | token 无效/没权限/超时/云端没返回 uid 等 |
 | `NO_BAMBUSOURCE` | 「没有找到 BambuSource 库（云端画面要用它）…放到抓帧桥同目录…」 | 库没放好，或显式路径不存在 |
-| `TIMEOUT` | 「TUTK 抓帧失败：…」 | 桥/进程超时 |
+| `TUTK_CREATE_FAILED` | 「桥没能建立 TUTK 会话（Bambu_Create 失败）…」 | 桥退出码 4：BambuSource 版本不匹配或 URL 不完整 |
+| `TUTK_OPEN_FAILED` | 「云端画面连不上打印机（Bambu_Open 失败）…」 | 桥退出码 5：抢跑、打印机离线 |
+| `TUTK_START_FAILED` | 「连上了但没能开始取流（Bambu_StartStream 失败）…」 | 桥退出码 6：打印机没开云画面 / 账号没权限 |
+| `DUMP_FAILED` / `NO_SAMPLES` | 「桥写不了临时样本文件…」/「采集窗口内没拿到任何画面样本…」 | 桥退出码 7 / 8 |
+| `TIMEOUT` | 「云画面抓帧超时：抓帧桥被中止，打印机那边的画面会话可能还占着 30~60 秒，等一会儿再拍。」 | 桥/进程超时；**这一类不自动重试** |
 | `EMPTY_DUMP` | 「桥没有输出样本（云画面没开、ttcode 过期，或 BambuSource 版本不匹配）」 | 桥跑了但没拿到画面 |
 | `FFMPEG_FAILED` / `NO_FFMPEG` | 「H.264 转 JPEG 失败（X1/H2/P2S 的 H.264 需要本机 ffmpeg）…」 | 没装 ffmpeg 或 ffmpeg 失败 |
 | `BRIDGE_HASH_MISMATCH` | 「抓帧桥和模块自带的不一致…」 | 预编译桥被改过/损坏 |
@@ -206,7 +234,9 @@ Release 信息本身走 `https://api.github.com/repos/ClusterM/open-bamboo-netwo
 ## 边界和代价
 
 - 只抓**一帧**，不是实时视频；没有声音，也不持续录像。
-- ttcode 的服务窗口，代码注释写的是大约 **9 分钟**（本模块不控制这个窗口）；每次走云端拍照都重新铸码，不复用缓存（代码里还留着 `TUTK_MAX_CACHE_MINUTES = 8` 常量，但当前没有缓存逻辑）。
+- ttcode 的服务窗口大约 **9~10 分钟**（本模块不控制这个窗口）；ttcode 本身**一次性**，所以每次尝试都重新铸码，**不复用缓存**（`TUTK_MAX_CACHE_MINUTES = 8` 只是历史常量，没有任何缓存逻辑 —— 缓存旧 URL 必然第二次失败）。
+- 云端抓帧最多试 **2 轮**；两轮之间会退 0.8 秒，让打印机收尾上一个会话。桥超时（`TIMEOUT`）那一类**不自动重试**：那时桥是被中止的，打印机的画面会话还占着，立刻重试只会再撞一次。
+- 拍照**永远局域网优先**，即使接口选的是「云端」。把能直连的打印机推到又慢又容易失败的云画面上去不是「切换」，是自找麻烦。
 - 云端账号没绑打印机、打印机离线、账号没有云画面权限，都会在铸码或 StartStream 阶段失败；不会返回旧图。
 - 局域网首次仍是 TOFU：第一次连接会信任当时看到的证书；要彻底排除中间人，只能带外核对指纹。MQTT `:8883`、MJPEG `:6000`、RTSPS `:322` 三套证书分开固定，不能互相顶替。
 - 桥是预编译二进制。模块自带的那份有 `SHA256SUMS` 校验；但清单缺失时会跳过（老版本兼容），自定义桥也不在清单里。这是供应链上的现实边界，不是「零信任」。

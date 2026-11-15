@@ -115,6 +115,9 @@ export async function listDevices(opts = {}) {
     const device = {
       serial,
       name,
+      // 这里**存原值**，不做代号->产品名的翻译：这个字段还会当 dev_version 发给云端的
+      // TUTK 铸码接口，Bambu 那边认的是内部代号（N2S / C12）。翻译只发生在显示层
+      // （lib/status.mjs 的 prettyModel），所以聊天里看到的是 A1，发出去的仍是 N2S。
       model: text(item.dev_model_name, 60) || text(item.dev_product_name, 60) || '未知型号',
       ip: text(item.dev_ip, 64),
     }

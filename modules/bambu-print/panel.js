@@ -59,6 +59,10 @@ const DEFAULTS = {
   tutkBridgePath: '',
   tutkLibPath: '',
   tutkTimeoutMs: 20000,
+  tutkAppCertPath: '',
+  tutkAppKeyPath: '',
+  tutkClientOsType: 'linux',
+  tutkExecutableInfoPath: '',
 }
 
 const FALLBACK_RULES = {
@@ -75,7 +79,11 @@ const FALLBACK_RULES = {
   selectedTtlMinutes: { kind: 'int', def: 10, min: 1, max: 60, step: 1, label: '群内选择记忆（分钟）', hint: '群里选过「第几台」之后记多久（下一条不用重选）。' },
   tutkBridgePath: { kind: 'text', def: '', label: '抓帧桥路径（留空 = 用自带的）', hint: '只有想换成别的桥程序时才填。' },
   tutkLibPath: { kind: 'text', def: '', label: 'BambuSource 库路径（留空 = 桥旁边自动找）', hint: '这里不打包它（OBN 的许可证是 AGPL-3.0）。点下面的「下载」会自动取回并放到桥同目录，国内走加速代理。' },
-  tutkTimeoutMs: { kind: 'int', def: 20000, min: 3000, max: 60000, step: 1000, label: '抓帧超时（毫秒）', hint: '云端抓一帧最长等多久（3000~60000）。' },
+  tutkTimeoutMs: { kind: 'int', def: 20000, min: 3000, max: 60000, step: 1000, label: '抓帧超时（毫秒）', hint: '云端抓一帧最长等多久（3000~60000），也就是抓帧桥的采集窗口。别为了快把它调小：窗口太短会只剩没有关键帧的中间帧，反而解不出图。' },
+  tutkAppCertPath: { kind: 'text', def: '', label: 'TUTK app leaf 证书路径（可选）', hint: '安全模式云端画面需要 PoP。只填你有权使用、与私钥匹配的证书 PEM；本模块不会提取或内置 Bambu Studio 私钥。' },
+  tutkAppKeyPath: { kind: 'text', def: '', label: 'TUTK app RSA 私钥路径（可选）', hint: '与上面证书匹配的 RSA PEM 私钥。文件保留在本机受限目录，不要发到聊天或提交到仓库。' },
+  tutkClientOsType: { kind: 'enum', def: 'linux', values: ['linux', 'windows'], label: 'TUTK app 证书平台', hint: '必须与 app leaf 所属平台一致。Windows leaf 还需要真实的 executable-info JSON。' },
+  tutkExecutableInfoPath: { kind: 'text', def: '', label: 'Windows executable-info JSON 路径（可选）', hint: '仅 Windows app leaf 需要；必须是对应已签名 Bambu Studio 可执行文件的真实 JSON，不能用 {} 代替。' },
 }
 
 const EMPTY_RISK = [
@@ -1061,6 +1069,8 @@ return function Panel (props) {
   tlsBlock,
   groupTitle('云端画面（TUTK）', '抓帧桥已经预编译好，留空即用；只差一份 BambuSource 库。'),
   grid([fieldBlock('tutkBridgePath'), fieldBlock('tutkLibPath'), fieldBlock('tutkTimeoutMs')]),
+  groupTitle('云端 PoP 凭据（可选）', 'err_code 84033543 时需要有效 app leaf + 配对 RSA 私钥；本模块不提取、不内置 Bambu Studio 私钥。'),
+  grid([fieldBlock('tutkAppCertPath'), fieldBlock('tutkAppKeyPath'), fieldBlock('tutkClientOsType'), fieldBlock('tutkExecutableInfoPath')]),
   tutkActions)
 
   // ======== ⑤ 帮助：风险告知 + 本地安全策略 ========

@@ -80,7 +80,8 @@ test('桥失败 / 空样本 / 缺路径 / 缺 URL 的错误码', async () => {
   try {
     const fail = fakeSpawn(async () => ({ code: 5, stderr: 'Bambu_Open 失败' }))
     const r1 = await captureViaBridge({ url: URL, bridgePath: '/x/bridge', dir, spawnImpl: fail.impl })
-    assert.equal(r1.code, 'BRIDGE_FAILED')
+    // 退出码 5 不再被压成笼统的 BRIDGE_FAILED：上层要能分清「没就绪」和「没开云画面」
+    assert.equal(r1.code, 'TUTK_OPEN_FAILED')
     assert.match(r1.error, /Bambu_Open/)
 
     const dir2 = await mkdtemp(path.join(os.tmpdir(), 'tutk-bridge-test-'))
@@ -91,6 +92,45 @@ test('桥失败 / 空样本 / 缺路径 / 缺 URL 的错误码', async () => {
 
     assert.equal((await captureViaBridge({ url: URL })).code, 'NO_BRIDGE')
     assert.equal((await captureViaBridge({ bridgePath: '/x' })).code, 'NO_URL')
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test('桥的 4/5/6/8 退出码各报各的：上层才分得清「没就绪」和「没开云画面」', async () => {
+  const expected = {
+    4: 'TUTK_CREATE_FAILED',
+    5: 'TUTK_OPEN_FAILED',
+    6: 'TUTK_START_FAILED',
+    8: 'NO_SAMPLES',
+  }
+  for (const [code, want] of Object.entries(expected)) {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'tutk-bridge-test-'))
+    try {
+      const spawn = fakeSpawn(async () => ({ code: Number(code), stderr: 'boom' }))
+      const r = await captureViaBridge({ url: URL, bridgePath: '/x/bridge', dir, spawnImpl: spawn.impl })
+      assert.equal(r.ok, false)
+      assert.equal(r.code, want, '退出码 ' + code + ' 应当报 ' + want)
+      assert.equal(r.exitCode, Number(code))
+      assert.equal(String(r.error).includes('SECRET'), false, '错误文本不能带凭据')
+      assert.equal(r.error.length > 8, true, '要有能看懂的话，不能只有一个码')
+    } finally { await rm(dir, { recursive: true, force: true }) }
+  }
+})
+
+test('桥退出码 2（用法错误）仍然回退旧协议，不会把自定义桥判死', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tutk-bridge-test-'))
+  try {
+    const spawn = fakeSpawn(async (cmd, args) => {
+      if (args.includes('--url-file')) return { code: 2, stderr: 'usage: bridge < stdin' }
+      return { code: 0, stdout: JPEG }
+    })
+    const wrapped = (cmd, args, opts) => {
+      const child = spawn.impl(cmd, args, opts)
+      child.stdin = { write: () => true, end: () => {}, on: () => {} }
+      return child
+    }
+    const r = await captureViaBridge({ url: URL, bridgePath: '/x/custom-bridge', dir, spawnImpl: wrapped })
+    assert.equal(r.ok, true, JSON.stringify(r))
+    assert.equal(r.protocol, 'legacy')
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 

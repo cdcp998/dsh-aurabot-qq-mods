@@ -16,17 +16,18 @@
 
 import path from 'node:path'
 import { createVault } from './lib/vault.mjs'
-import { createEnvelopeService, DEFAULT_ENROLL_BASE } from './lib/envelope.mjs'
+import { createEnvelopeService, DEFAULT_ENROLL_BASE, maskAccount } from './lib/envelope.mjs'
 import { createPrinterManager } from './lib/printer.mjs'
 import { captureFrame, learnCameraCert } from './lib/camera.mjs'
 import { discoverPrinters, DISCOVERY_PORT } from './lib/discover.mjs'
 import { prettyFingerprint } from './lib/tls-cert.mjs'
 import { listDevices, REGIONS } from './lib/cloud.mjs'
-import { mintTutcode, TUTK_DEFAULT_TIMEOUT_MS, TUTK_MAX_TIMEOUT_MS } from './lib/tutk.mjs'
+import { mintTutcode, buildTutkPoPHeaders, TUTK_DEFAULT_TIMEOUT_MS, TUTK_MAX_TIMEOUT_MS } from './lib/tutk.mjs'
 import { captureViaBridge, checkBridgeBinary, defaultBridgePath, BAMBUSOURCE_URL, BAMBUSOURCE_FILE, BAMBUSOURCE_ADVICE } from './lib/tutk-bridge.mjs'
+import { tutkServerStateOf, waitTutkReady, createSerialGate, isRetriableTutkFailure, prepareRejectionOf, PREPARE_ERR_SECURED } from './lib/tutk-session.mjs'
 import { downloadBambuSource, isCnLikely, OBN_RELEASES, resolveDestDir } from './lib/tutk-lib.mjs'
 import { createCloudLogin, verifyCloudToken, CloudAuthError } from './lib/cloud-auth.mjs'
-import { normalizeStatus, formatStatus, formatChoiceList } from './lib/status.mjs'
+import { normalizeStatus, formatStatus, formatChoiceList, prettyModel } from './lib/status.mjs'
 import { SETTING_RULES, normalizeSettings, describeRules, effectiveEnabled } from './lib/settings.mjs'
 import {
   parseIdList, roleOf, checkPrivate, checkGroup, groupMode, effectiveGroupMode, effectiveGroupPhoto,
@@ -64,7 +65,9 @@ const HELP_PAGES = [
     lines: [
       '看状态、暂停继续、开关灯、调速、调温、拍照，一条命令做一件事。',
       '/打印机 状态 [打印机]',
-      '  看进度、层数、已打印 / 剩余、预计完成和温度。多台不写名字会先问你是哪台。',
+      '  看进度、层数、已打印 / 剩余、预计完成和温度。不写名字就一次给全部，合并成一张卡片。',
+      '/打印机 诊断 [打印机]',
+      '  只读自检：凭据齐不齐、走的是云端还是局域网、能不能真连上。状态不出来时先发它。',
       '/打印机 暂停 · 继续 · 停止 [打印机]',
       '  停止会再要一次确认；群里默认只能看，群权限改成「控制」后才能暂停、继续、停止。',
       '/打印机 灯 开|关 [打印机]',
@@ -175,26 +178,62 @@ function localMaskSerial (serial) {
 }
 
 /**
- * 「你有多台打印机」的合并转发：每台一个节点，列出名字/型号/序列号/绑定名。
+ * 「你有多台打印机」的合并转发：每台一个节点，列出名字/型号/序列号。
  * 比一行行纯文本更好认，也不会占满聊天。内容全部打码（序列号），不含任何秘密。
+ *
+ * 两条经验：
+ *   · 型号要翻成产品名（N2S -> A1），否则用户看到一串代号，认不出是哪台；
+ *   · 「凭据：xxx」只在**确实有好几条凭据**时才写 —— 只有一条账号时，
+ *     每台后面都重复一遍同一行，纯噪音。
+ *
  * @param {Array} list vault.printers() 的结果
  */
 function choiceForwardNodes (list) {
   const rows = Array.isArray(list) ? list : []
+  // 只有一条凭据时不重复标注；多条才值得说「这台挂在哪条凭据下」
+  const labels = new Set(rows
+    .map((item) => String((item && item.bindingLabel) || '').trim())
+    .filter(Boolean))
+  const showCredential = labels.size > 1
   return rows.map((item, index) => {
     const p = item && typeof item === 'object' ? item : {}
     const name = String(p.name || p.label || '').trim() || '未命名打印机'
     const parts = []
     if (p.label && p.label !== name) parts.push('绑定：' + p.label)
-    if (p.model) parts.push('型号 ' + p.model)
+    const model = prettyModel(p.model)
+    if (model) parts.push(model)
     if (p.serial) parts.push('序列号 ' + localMaskSerial(p.serial))
-    if (p.bindingLabel && p.bindingLabel !== name && p.bindingLabel !== p.label) parts.push('凭据：' + p.bindingLabel)
+    const credential = String(p.bindingLabel || '').trim()
+    if (showCredential && credential && credential !== name && credential !== p.label) parts.push('凭据：' + credential)
     return {
       type: 'node',
       data: {
         name: '拓竹',
         uin: '0',
-        content: (index + 1) + '. ' + name + (parts.length ? '\n' + parts.join(' · ') : ''),
+        content: (index + 1) + '. ' + name + (parts.length ? '\n   ' + parts.join(' · ') : ''),
+      },
+    }
+  })
+}
+
+/**
+ * 多台打印机的合并转发：每台一个节点，节点正文就是这一台的整段文本。
+ *
+ * 用于「/打印机 状态」「/打印机 诊断」在未指定且有多台时——一次折叠成一张卡片，
+ * 不在聊天里刷一屏。节点里不含任何秘密（调用方给的正文已经打过码）。
+ * @param {Array<{name:string, body:string}>} items
+ */
+function multiForwardNodes (items) {
+  const rows = Array.isArray(items) ? items : []
+  return rows.map((item, index) => {
+    const one = item && typeof item === 'object' ? item : {}
+    const title = String(one.name || '').trim() || ('第 ' + (index + 1) + ' 台')
+    return {
+      type: 'node',
+      data: {
+        name: '拓竹',
+        uin: '0',
+        content: title + '\n' + String(one.body || ''),
       },
     }
   })
@@ -237,7 +276,7 @@ const IPV4_RE = /^\d{1,3}(\.\d{1,3}){3}$/
 export default {
   id: 'bambu-print',
   name: '拓竹',
-  version: '1.1.1',
+  version: '1.1.3',
   api: 1,
   description: '看拓竹 3D 打印机状态、暂停继续、停止、灯光、温度和拍照；每个用户一条独立加密凭据，默认谁也看不到别人的 token，只有本人主动授权才限时共享。',
   panel: 'panel.js',
@@ -269,6 +308,10 @@ export default {
     tutkBridgePath: '',
     tutkLibPath: '',
     tutkTimeoutMs: 20000,
+    tutkAppCertPath: '',
+    tutkAppKeyPath: '',
+    tutkClientOsType: 'linux',
+    tutkExecutableInfoPath: '',
     enrollBaseUrl: '',
     enrollTtlMinutes: 60,
     enrollMaxTtlMinutes: 1440,
@@ -281,6 +324,62 @@ export default {
     const log = api.log
     const capture = testHooks.captureFrame || captureFrame
     const discoverDevices = testHooks.listDevices || listDevices
+
+    // 云端抓帧的重试策略。ttcode 一次性 + 打印机窗口约 9~10 分钟，所以：
+    //   · 最多试 2 次，每次重新铸码；
+    //   · 两次之间退一步，让打印机收尾上一个会话。
+    const TUTK_SNAPSHOT_ATTEMPTS = 2
+    const TUTK_RETRY_BACKOFF_MS = 800
+    // 「等打印机就绪」只是**第二轮**的提前量，不是闸门：
+    //   · 第一轮**一秒都不等**，和 v1.1.2 完全一样 —— 那次改动就是因为在这里加了等待/否决
+    //     才把本来能出图的打印机搞坏的；
+    //   · 只有第一轮已经失败了、要重试时才值得等（最多 5 秒），那时抢跑的可能性最大。
+    // 无论如何都会真的去起桥：ipcam.tutk_server 在旧固件上可能根本不上报，或者报的是过期值。
+    const TUTK_READY_WAIT_MS = [0, 5000]
+    const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+    /**
+     * Mint TUTK with optional app PoP from operator-provided files. Private key bytes
+     * stay transient in this call and are never returned or logged.
+     */
+    async function mintTutkConfigured (opts = {}) {
+      const s = settings()
+      const pop = await buildTutkPoPHeaders({
+        certPath: s.tutkAppCertPath,
+        keyPath: s.tutkAppKeyPath,
+        osType: s.tutkClientOsType,
+        executableInfoPath: s.tutkExecutableInfoPath,
+      })
+      if (!pop.ok) return pop
+      const minted = await (testHooks.mintTutcode || mintTutcode)({ ...opts, popHeaders: pop.headers })
+      if (!minted.ok && minted.status === 403) {
+        return {
+          ...minted,
+          code: pop.configured ? 'POP_REJECTED' : 'POP_REQUIRED',
+          error: pop.configured
+            ? 'Bambu 云端拒绝了配置的 app PoP（HTTP 403）。请核对 leaf 平台、证书/私钥配对和 Windows executable-info。'
+            : 'Bambu 云端拒绝了 TUTK 铸码请求（HTTP 403）。这个账号/固件要求 app PoP；请在设置里配置你有权使用的 app leaf 和匹配 RSA 私钥。',
+          popConfigured: pop.configured,
+        }
+      }
+      return { ...minted, popConfigured: pop.configured }
+    }
+
+    /**
+     * 打印机拒收 prepare（err_code 84033543）时给人的说明。
+     *
+     * 这是**云端 + 固件**的组合问题，不是本模块能修的：安全模式要求 ttcode 用打印机设备证书
+     * 加密（ttcode_enc），而云端只有在 `/user/ttcode` 的 PoP 头（切片器应用证书 + 私钥）
+     * 被接受时才会下发加密形态。第三方客户端只有用户 token，拿不到那把私钥。
+     * 出处：OBN research/10.03 §"Cleartext dispatch correlates with whether the cloud accepts
+     * the mint's PoP"、issue #112 / #119。
+     */
+    const PREPARE_SECURED_TEXT =
+      '打印机拒收了这次云画面请求（err_code 84033543）：云端给的是**明文** ttcode，' +
+      '而这台打印机的固件在安全模式下只认加密过的 ttcode_enc。' +
+      '云端 PoP 需要配置你有权使用的 app leaf + 配对 RSA 私钥（设置里的 TUTK PoP 凭据）。' +
+      '本模块不会提取、下载或内置 Bambu Studio 私钥；没有有效 PoP 时，云端 TUTK 对这台安全模式打印机无法工作。' +
+      '配置后若仍被拒，请核对 app leaf 与平台（linux/windows）是否匹配、系统时钟是否准确；Windows leaf 还必须提供真实 executable-info JSON。'
 
     // ---------- 设置 ----------
     // 启动对齐（在 vault 创建之前做，只碰设置，不碰任何秘密）：
@@ -375,6 +474,10 @@ export default {
         tutkBridgePath: n.tutkBridgePath,
         tutkLibPath: n.tutkLibPath,
         tutkTimeoutMs: n.tutkTimeoutMs,
+        tutkAppCertPath: n.tutkAppCertPath,
+        tutkAppKeyPath: n.tutkAppKeyPath,
+        tutkClientOsType: n.tutkClientOsType,
+        tutkExecutableInfoPath: n.tutkExecutableInfoPath,
         enrollBaseUrl: n.enrollBaseUrl,
         enrollTtlMinutes: n.enrollTtlMinutes,
         enrollMaxTtlMinutes: n.enrollMaxTtlMinutes,
@@ -471,6 +574,8 @@ export default {
       statusTtlMs: 3000,
       certTrust,
     })
+    // 同一台打印机同时只跑一个抓帧（见 snapshotOf 的注释）。
+    const snapshotGate = createSerialGate()
     api.onDispose(() => { try { manager.closeAll() } catch (error) { /* 忽略 */ } vault.lockAll() })
 
     /**
@@ -960,71 +1065,205 @@ export default {
      *
      * 注：云端 token 与 ttcode 只在本函数局部变量里出现，不写日志、不进错误文本。
      */
+    /**
+     * 拍一张。顺序和切片器一致：
+     *   1) 有局域网地址 + 访问码 → 直接走局域网（A1/P1 :6000 MJPEG；X1/H2/P2S :322 RTSPS，需要 ffmpeg）；
+     *   2) 局域网不通 / 没有局域网信息 → 用该打印机所属用户的云端 token 铸 ttcode，走 TUTK 云画面，
+     *      由本机配置的 TUTK 桥接程序取一帧；
+     *   3) 两条都不行 → 如实说明缺什么（token / 桥接程序 / ffmpeg），不假装拍到了。
+     *
+     * 2026-11 修「前面能出图、后面就不行了」，三条根因都出自 OBN 的逆向文档
+     * （ClusterM/open-bamboo-networking research/06.07-tutk.md、08.11-camera.md、issue #100）：
+     *
+     *   · **铸码 ≠ 就绪**。`POST /user/ttcode` 只让云端把 signed `liveview.prepare` 推给打印机，
+     *     打印机把 `ipcam.tutk_server` 翻成 "enable" 之后才接受 TUTK 会话。以前是铸完码立刻起桥，
+     *     等于跟打印机抢时间 —— 撞上还开着的旧窗口就出图（所以「前面可以正常获取图片」），
+     *     窗口一关就必然抢跑失败（所以「后面就不行了」）。现在先等这个字段（最多 5 秒，
+     *     和 OBN 自己的等待上限一致），等不到就不起桥。
+     *   · **ttcode 是一次性的**。失败后用同一个 URL 重试没有意义，每次尝试都必须重新铸码。
+     *   · **桥被 SIGKILL 就不走 Bambu_Close / Bambu_Destroy**，打印机的画面 worker 会被占住
+     *     25~56 秒（OBN issue #100：补上关闭包后重连从 25~56 秒降到 0.9~2.5 秒）。
+     *     那正是「一次失败之后次次失败」的放大器。所以桥的超时给得足够宽，宁可多等也不杀进程；
+     *     真的超时了也不再立刻重试（会话还占着，立刻重试只会再撞一次）。
+     *
+     * 另外两件事：
+     *   · 同一台打印机同时只跑一个抓帧（`snapshotGate`）：:6000 只接受 2 路并发（P1S 已知怪癖），
+     *     云端一次也只该开一个 TUTK 会话。
+     *   · 接口可以切换：显式选了「云端」就先走云端、失败再切回局域网；没选过仍然局域网优先。
+     *
+     * 注：云端 token 与 ttcode 只在本函数局部变量里出现，不写日志、不进错误文本。
+     */
     async function snapshotOf(printer, who) {
-      const s = settings()
+      const key = String(printer.serial || printer.bindingId || printer.ref || 'printer')
+      return snapshotGate.run(key, () => snapshotOnce(printer, who))
+    }
+
+    async function snapshotOnce(printer, who) {
       const ip = String(printer.ip || '').trim()
       const code = String(printer.accessCode || '').trim()
+
+      // 顺序固定：有局域网地址就先走局域网，失败再回退云端 TUTK。
+      //
+      // 以前试过「接口选了云端就先走云端」，结果是把本来走局域网能出图的打印机
+      // 推到又慢又容易失败的云画面上去 —— 那不是「切换」，那是自找麻烦。
+      // 局域网永远更快、更稳，访问码也不出本机；只有局域网这条路真的走不通时才用云端。
       let lanError = null
       if (ip && code) {
-        try {
-          // 摄像头也是自签名证书：先用锚点严格校验；没固定过就先学一次。
-          // 学不到锚点就**绝不抓拍**（review P1-4）：没有锚点的 MJPEG 连接不校验证书，
-          // 认证包里就是访问码，等于把它交给一个可能是 MITM 的对端。
-          let anchors = printer.cameraCa ? [printer.cameraCa] : []
-          let pinned = anchors.length > 0
-          if (!anchors.length && typeof learnCameraCertOf === 'function') {
-            const learned = await learnCameraCertOf(printer, who)
-            if (learned && learned.ok && learned.pem) {
-              anchors = [learned.pem]
-              pinned = true
-            } else {
-              const why = (learned && (learned.error || learned.code)) || '没读到摄像头证书'
-              // 云端打印机还能回退 TUTK；纯局域网打印机只能如实失败。
-              if (printer.mode !== 'cloud') {
-                return { ok: false, code: (learned && learned.code) || 'CAMERA_UNPINNED', message: '摄像头证书没固定，为了不把访问码交给不认识的对端，这次不抓拍：' + why }
-              }
-              lanError = '摄像头证书没固定：' + why
-            }
-          }
-          if (!pinned) {
-            // 走到这里说明是云端打印机且锚点缺失：局域网这条路不安全，直接跳到云端 TUTK。
-            throw Object.assign(new Error(lanError || '摄像头证书没固定，跳过局域网抓拍'), { code: 'CAMERA_UNPINNED' })
-          }
-          // 画面端口有两套证书：A1/P1 的 MJPEG(:6000) 用上面的 anchors；
-          // X1/H2/P2S/X2D 的 RTSPS(:322) 是另一个证书，必须单独 pin（见 review 复查 P1）。
-          // 没 pin 时 captureRtspsSnapshot 会在 spawn ffmpeg **之前**失败，访问码连 stdin 都没进过。
-          const jpeg = await capture({
-            host: ip,
-            accessCode: code,
-            model: printer.model,
-            timeoutMs: 15000,
-            ca: anchors,
-            expectedFingerprint: String(printer.rtspsFingerprint || ''),
-            rtspsCa: String(printer.rtspsCa || ''),
-          })
-          // 第一次用 RTSPS 时把 :322 的指纹固定下来（下次起就是严格比对）
-          const shotPin = jpeg && jpeg.fingerprint256
-          if (shotPin && !printer.rtspsFingerprint && typeof learnCameraCertOf === 'function') {
-            try {
-              const ownerQQ = String(printer.ownerQQ || (who && who.userId) || '')
-              if (ownerQQ && vault.isUnlocked(ownerQQ)) {
-                await vault.setPrinterCert(ownerQQ, { bindingId: printer.bindingId, serial: printer.serial, certPort: 322 }, { pem: jpeg.pem, fingerprint256: shotPin, subject: jpeg.subject, notAfter: jpeg.notAfter }, {})
-                printer.rtspsFingerprint = shotPin
-                printer.rtspsCa = String(jpeg.pem || '')
-                await audit(ownerQQ, 'pin-cert', true, ('rtsps ' + String(shotPin).slice(0, 12)), printer.serial)
-              }
-            } catch (error) {
-              // 固定失败不影响这一张图，只是下次还要重新学
-              log.warn('固定 RTSPS 证书失败：' + ((error && error.message) || error))
-            }
-          }
-          return { ok: true, jpeg, note: printer.mode === 'cloud' ? '云端账号的打印机，画面走局域网' : '' }
-        } catch (error) {
-          lanError = String((error && error.message) || error)
-        }
+        const lanShot = await lanSnapshot(printer, who, { ip, code })
+        if (lanShot.ok) return lanShot
+        if (lanShot.hard) return { ok: false, code: lanShot.code, message: lanShot.message }
+        lanError = lanShot.lanError
       }
 
-      // ---- 云端 TUTK ----
+      return cloudSnapshot(printer, who, { lanError })
+    }
+
+    /**
+     * 局域网这一路。`hard` 表示「不该再去试云端」（纯局域网绑定 + 证书没固定这类）。
+     * @returns {Promise<{ok:true,jpeg:Buffer,note:string}|{ok:false,hard?:boolean,code?:string,message?:string,lanError?:string}>}
+     */
+    async function lanSnapshot(printer, who, { ip, code }) {
+      try {
+        // 摄像头也是自签名证书：先用锚点严格校验；没固定过就先学一次。
+        // 学不到锚点就**绝不抓拍**（review P1-4）：没有锚点的 MJPEG 连接不校验证书，
+        // 认证包里就是访问码，等于把它交给一个可能是 MITM 的对端。
+        let anchors = printer.cameraCa ? [printer.cameraCa] : []
+        let pinned = anchors.length > 0
+        let lanError = null
+        if (!anchors.length && typeof learnCameraCertOf === 'function') {
+          const learned = await learnCameraCertOf(printer, who)
+          if (learned && learned.ok && learned.pem) {
+            anchors = [learned.pem]
+            pinned = true
+          } else {
+            const why = (learned && (learned.error || learned.code)) || '没读到摄像头证书'
+            // 云端打印机还能回退 TUTK；纯局域网打印机只能如实失败。
+            if (printer.mode !== 'cloud') {
+              return {
+                ok: false,
+                hard: true,
+                code: (learned && learned.code) || 'CAMERA_UNPINNED',
+                message: '摄像头证书没固定，为了不把访问码交给不认识的对端，这次不抓拍：' + why,
+              }
+            }
+            lanError = '摄像头证书没固定：' + why
+          }
+        }
+        if (!pinned) {
+          // 走到这里说明是云端打印机且锚点缺失：局域网这条路不安全，直接跳到云端 TUTK。
+          return { ok: false, lanError: lanError || '摄像头证书没固定，跳过局域网抓拍' }
+        }
+        // 画面端口有两套证书：A1/P1 的 MJPEG(:6000) 用上面的 anchors；
+        // X1/H2/P2S/X2D 的 RTSPS(:322) 是另一个证书，必须单独 pin（见 review 复查 P1）。
+        // 没 pin 时 captureRtspsSnapshot 会在 spawn ffmpeg **之前**失败，访问码连 stdin 都没进过。
+        const jpeg = await capture({
+          host: ip,
+          accessCode: code,
+          model: printer.model,
+          timeoutMs: 15000,
+          ca: anchors,
+          expectedFingerprint: String(printer.rtspsFingerprint || ''),
+          rtspsCa: String(printer.rtspsCa || ''),
+        })
+        // 第一次用 RTSPS 时把 :322 的指纹固定下来（下次起就是严格比对）
+        const shotPin = jpeg && jpeg.fingerprint256
+        if (shotPin && !printer.rtspsFingerprint && typeof learnCameraCertOf === 'function') {
+          try {
+            const ownerQQ = String(printer.ownerQQ || (who && who.userId) || '')
+            if (ownerQQ && vault.isUnlocked(ownerQQ)) {
+              await vault.setPrinterCert(ownerQQ, { bindingId: printer.bindingId, serial: printer.serial, certPort: 322 }, { pem: jpeg.pem, fingerprint256: shotPin, subject: jpeg.subject, notAfter: jpeg.notAfter }, {})
+              printer.rtspsFingerprint = shotPin
+              printer.rtspsCa = String(jpeg.pem || '')
+              await audit(ownerQQ, 'pin-cert', true, ('rtsps ' + String(shotPin).slice(0, 12)), printer.serial)
+            }
+          } catch (error) {
+            // 固定失败不影响这一张图，只是下次还要重新学
+            log.warn('固定 RTSPS 证书失败：' + ((error && error.message) || error))
+          }
+        }
+        return { ok: true, jpeg, note: printer.mode === 'cloud' ? '云端账号的打印机，画面走局域网' : '' }
+      } catch (error) {
+        return { ok: false, lanError: String((error && error.message) || error) }
+      }
+    }
+
+    /**
+     * 等打印机把 TUTK 服务端打开（`push_status.ipcam.tutk_server === "enable"`）。
+     *
+     * 判据来自 OBN：铸码之后云端还要把 signed `liveview.prepare` 推给打印机，打印机回
+     * `{"liveview":{"command":"prepare","result":"succeed"}}` 才翻这个字段；**在这之前开的会话必然失败**。
+     * OBN 自己也只等 5 秒。
+     *
+     * 老固件可能根本不报这个字段 —— 那就不能一直等，给一小段缓冲就交给桥去试。
+     * @returns {Promise<{ready:boolean,supported:boolean,observed:string,probes:number}>}
+     */
+    async function waitTutkServerReady(printer, who, { deadlineMs }) {
+      const probeTutkServer = testHooks.probeTutkServer
+      if (typeof probeTutkServer === 'function') {
+        return waitTutkReady({ probe: () => probeTutkServer(printer, who), deadlineMs })
+      }
+      let target = null
+      try {
+        target = targetOf(printer, who)
+      } catch {
+        target = null
+      }
+      if (!target || target.ok !== true) return { ready: false, supported: false, observed: '', probes: 0 }
+      const probe = async () => {
+        const r = await manager.status(target, { force: true, timeoutMs: 2500 })
+        return r && r.ok ? tutkServerStateOf(r.report) : ''
+      }
+      return waitTutkReady({ probe, deadlineMs, intervalMs: 300, unsupportedGraceMs: 500 })
+    }
+
+    /**
+     * 诊断专用：铸码之后轮询打印机报文，把 `print.liveview` 的 prepare 回执和
+     * `print.ipcam.tutk_server` 都抓下来。
+     *
+     * 这两个东西是判断「云端到底有没有把画面放行」的唯一证据：
+     *   · 成功时回执带 `ttcode_enc`（684 字符）+ `result: "succeed"`，随后 tutk_server 翻 enable；
+     *   · 被拒时回执带明文 `ttcode` + `err_code: 84033543`（安全模式要求加密凭据）；
+     *   · 只有 `{command, result:""}` 说明云端推了个空壳，打印机没法用。
+     * 只读（只发 pushall），不建 TUTK 会话。
+     * @returns {Promise<{liveview:object|null, tutkServer:string}>}
+     */
+    async function waitForLiveview(printer, who, deadlineMs) {
+      let target = null
+      try {
+        target = targetOf(printer, who)
+      } catch {
+        target = null
+      }
+      if (!target || target.ok !== true) return { liveview: null, tutkServer: '' }
+      const startedAt = now()
+      let liveview = null
+      let tutkServer = ''
+      for (;;) {
+        try {
+          const r = await manager.status(target, { force: true, timeoutMs: 2500 })
+          if (r && r.ok) {
+            const pr = (r.report && r.report.print && typeof r.report.print === 'object') ? r.report.print : {}
+            const lv = pr.liveview || (r.report && r.report.liveview)
+            if (lv && typeof lv === 'object') liveview = lv
+            const state = tutkServerStateOf(r.report)
+            if (state) tutkServer = state
+          }
+        } catch {
+          /* 单次读失败继续等 */
+        }
+        if ((liveview && tutkServer === 'enable') || now() - startedAt >= deadlineMs) break
+        await pause(400)
+      }
+      return { liveview, tutkServer }
+    }
+
+    /**
+     * 云端 TUTK 这一路。ttcode 一次性 → 每次尝试都重新铸码；铸完先等打印机就绪再起桥。
+     * @returns {Promise<{ok:true,jpeg:Buffer,note:string}|{ok:false,code:string,message:string}>}
+     */
+    async function cloudSnapshot(printer, who, { lanError }) {
+      const s = settings()
+      const prefix = lanError ? '局域网拍不了（' + lanError + '）。' : ''
       if (printer.mode !== 'cloud') {
         return { ok: false, code: 'NO_LAN', message: '局域网拍不了：' + (lanError || '没有可用的地址/访问码') }
       }
@@ -1035,8 +1274,7 @@ export default {
         return {
           ok: false,
           code: 'NO_TUTK_TOOL',
-          message: (lanError ? '局域网拍不了（' + lanError + '）。' : '') +
-            '云端画面要走 TUTK：模块自带抓帧桥，请在设置里指定它的路径。',
+          message: prefix + '云端画面要走 TUTK：模块自带抓帧桥，请在设置里指定它的路径。',
         }
       }
       // 优先用 ref 里已经带出来的 token（授权路径下秘密在授权会话里，不需要本人再解锁）
@@ -1049,41 +1287,138 @@ export default {
           const secret = vault.secretOf(secretOwner, printer.bindingId)
           if (secret && secret.mode === 'cloud') { accessToken = secret.accessToken; tokenRegion = secret.region || tokenRegion }
         } catch (error) {
-          return { ok: false, code: 'LOCKED', message: '云端画面需要这台打印机的 token，但绑定者现在没解锁：让他私聊随便发一条打印机命令（比如「/打印机 状态」），密钥会自动恢复，再试一次。' }
+          return { ok: false, code: 'LOCKED', message: prefix + '云端画面需要这台打印机的 token，但绑定者现在没解锁：让他私聊随便发一条打印机命令（比如「/打印机 状态」），密钥会自动恢复，再试一次。' }
         }
       }
       if (!accessToken) {
-        return { ok: false, code: 'NO_TOKEN', message: '这台打印机没有云端 token，铸不了云画面凭据。' }
+        return { ok: false, code: 'NO_TOKEN', message: prefix + '这台打印机没有云端 token，铸不了云画面凭据。' }
       }
-      const minted = await (testHooks.mintTutcode || mintTutcode)({
-        accessToken,
-        serial: printer.serial,
-        region: tokenRegion,
-        devVersion: printer.model || '',
-        timeoutMs: 12000,
-      })
-      if (!minted.ok) return { ok: false, code: minted.code, message: '云画面铸码失败：' + minted.error }
-      const timeoutMs = Math.min(TUTK_MAX_TIMEOUT_MS, Math.max(3000, Number(s.tutkTimeoutMs) || TUTK_DEFAULT_TIMEOUT_MS))
+      // 采集窗口：和改动前一致，由 tutkTimeoutMs 决定（默认 20000 毫秒 → 20 秒）。
+      // 注意别为了「快」把它调小：p2p 打洞 + 首帧实测要 1.3~2.6 秒，窗口太短会只剩
+      // 没有 SPS/PPS 的中间帧，ffmpeg 解不出图 —— v1.1.3 把它改成 3 秒就是这么坏掉的。
+      const windowMs = Math.min(TUTK_MAX_TIMEOUT_MS, Math.max(3000, Number(s.tutkTimeoutMs) || TUTK_DEFAULT_TIMEOUT_MS))
+      const seconds = Math.min(60, Math.max(2, Math.round(windowMs / 1000)))
       const bridgeCheck = await checkBridgeBinary(bridgePath, { libPath })
-      const frame = await (testHooks.captureViaBridge || captureViaBridge)({
-        url: minted.url,
-        bridgePath,
-        libPath: libPath || bridgeCheck.libPath || '',
-        seconds: Math.max(2, Math.round(timeoutMs / 1000)),
-        timeoutMs: timeoutMs + 20000,
-      })
-      if (!frame.ok) {
-        if (frame.code === 'NO_BAMBUSOURCE' || frame.code === 'MISSING') {
-          return { ok: false, code: 'NO_BAMBUSOURCE', message: BAMBUSOURCE_ADVICE + '把它放到抓帧桥同目录（' + path.dirname(bridgePath) + '），或在设置里填「BambuSource 库路径」。' }
+      let lastFailure = null
+      let lastReady = null
+      for (let attempt = 0; attempt < TUTK_SNAPSHOT_ATTEMPTS; attempt += 1) {
+        // ttcode 一次性：每次尝试都重新铸码，绝不复用上一轮的 URL
+        const minted = await mintTutkConfigured({
+          accessToken,
+          serial: printer.serial,
+          region: tokenRegion,
+          devVersion: printer.model || '',
+          timeoutMs: 12000,
+        })
+        if (!minted.ok) {
+          lastFailure = { ok: false, code: minted.code, message: prefix + '云画面铸码失败：' + minted.error }
+          // 铸码失败里只有瞬时类值得再来一次（限流/网络/超时）；403/401 再试也没用
+          if (!['TIMEOUT', 'NETWORK', 'HTTP'].includes(String(minted.code))) break
+          if (attempt + 1 < TUTK_SNAPSHOT_ATTEMPTS) await pause(TUTK_RETRY_BACKOFF_MS)
+          continue
         }
-        return { ok: false, code: frame.code, message: '云画面抓帧失败：' + frame.error }
+        // 铸码后短探一次：如果回执明确拒收了**这一枚** ttcode，就别去空等 20 秒采集窗口。
+        // 只做一次 status（不轮询、不等待），拿不到就照常往下走 —— 绝不能又变成闸门。
+        if (attempt === 0) {
+          const probe = await waitForLiveview(printer, who, 0)
+          if (prepareRejectionOf(probe.liveview, minted.uid) === 'PREPARE_SECURED') {
+            return { ok: false, code: 'TUTK_PREPARE_REJECTED', message: prefix + PREPARE_SECURED_TEXT }
+          }
+        }
+        // 第一轮不做任何等待（和 v1.1.2 一致）；只有重试时才给一段提前量等
+        // ipcam.tutk_server 翻成 enable。等不到也照样去起桥 —— 它是提前量，不是闸门。
+        const readyWait = Number(testHooks.tutkReadyDeadlineMs) > 0
+          ? Number(testHooks.tutkReadyDeadlineMs)
+          : TUTK_READY_WAIT_MS[Math.min(attempt, TUTK_READY_WAIT_MS.length - 1)]
+        const ready = readyWait > 0
+          ? await waitTutkServerReady(printer, who, { deadlineMs: readyWait })
+          : null
+        lastReady = ready
+        const frame = await (testHooks.captureViaBridge || captureViaBridge)({
+          url: minted.url,
+          bridgePath,
+          libPath: libPath || bridgeCheck.libPath || '',
+          seconds,
+          // 桥自己还有 20s(Bambu_Open) + 20s(StartStream) 的预算。宁可多等，也不要 SIGKILL：
+          // 被杀的桥不会走 Bambu_Close / Bambu_Destroy，打印机的画面 worker 会被占住 25~56 秒。
+          timeoutMs: seconds * 1000 + 45000,
+        })
+        if (frame.ok) {
+          const via = frame.via === 'h264' ? 'H.264' : 'MJPEG'
+          return {
+            ok: true,
+            jpeg: frame.jpeg,
+            note: prefix
+              ? '局域网拍不了，改用云端画面（' + via + ' 经 ' + path.basename(bridgePath) + '）'
+              : '云端 TUTK 画面（' + via + ' 经 ' + path.basename(bridgePath) + '）',
+          }
+        }
+        if (frame.code === 'NO_BAMBUSOURCE' || frame.code === 'MISSING') {
+          return {
+            ok: false,
+            code: 'NO_BAMBUSOURCE',
+            message: BAMBUSOURCE_ADVICE + '把它放到抓帧桥同目录（' + path.dirname(bridgePath) + '），或在设置里填「BambuSource 库路径」。',
+          }
+        }
+        lastFailure = {
+          ok: false,
+          code: frame.code,
+          message: prefix + '云画面抓帧失败：' + frame.error + readyHintOf(lastReady),
+        }
+        // 超时 = 桥是被我们中止的，打印机的会话还占着：立刻重试只会再撞一次
+        if (frame.code === 'TIMEOUT') {
+          return {
+            ok: false,
+            code: 'TIMEOUT',
+            message: prefix + '云画面抓帧超时：抓帧桥被中止，打印机那边的画面会话可能还占着 30~60 秒，等一会儿再拍。',
+          }
+        }
+        if (!isRetriableTutkFailure(frame.code)) break
+        if (attempt + 1 < TUTK_SNAPSHOT_ATTEMPTS) await pause(TUTK_RETRY_BACKOFF_MS)
       }
-      return { ok: true, jpeg: frame.jpeg, note: '云端 TUTK 画面（' + (frame.via === 'h264' ? 'H.264' : 'MJPEG') + ' 经 ' + path.basename(bridgePath) + '）' }
+      return lastFailure || { ok: false, code: 'TUTK_FAILED', message: prefix + '云画面抓帧失败。' }
+    }
+
+    /**
+     * 从 print.fun 的第 29 位判定「开发者模式」开没开（OBN research/10.03 §"Detecting
+     * Developer Mode"）：bit29 = 0 → 开发者模式**开**，固件**要求明文** ttcode、忽略
+     * ttcode_enc；bit29 = 1 → 安全模式，必须 ttcode_enc。
+     *
+     * 这决定了云端 prepare 能不能被接受，所以拍照失败时值得直接告诉用户。
+     * 有些机型（例如 A1）根本不报 fun，那就返回空串，别猜。
+     * @param {any} fun print.fun 原始值（十进制数、十进制串或 0x 十六进制串）
+     * @returns {'on'|'off'|''}
+     */
+    function devModeOf (fun) {
+      if (fun === undefined || fun === null || fun === '') return ''
+      let low32 = NaN
+      if (typeof fun === 'string') {
+        const s = fun.trim().toLowerCase().replace(/^0x/, '')
+        if (/^[0-9a-f]+$/.test(s) && s.length <= 16) low32 = parseInt(s.slice(-8), 16)
+        else if (/^\d+$/.test(s)) low32 = Number(s) % 4294967296
+      } else if (typeof fun === 'number' && Number.isFinite(fun)) {
+        low32 = Math.abs(Math.trunc(fun)) % 4294967296
+      }
+      if (!Number.isFinite(low32)) return ''
+      return ((low32 >>> 29) & 1) === 0 ? 'on' : 'off'
+    }
+
+    /**
+     * 失败文案里补一句「当时打印机侧的 ipcam.tutk_server 是什么」。
+     * 这句是为了让人一眼看出是不是抢跑，而不是再去猜「没画面」是什么意思。
+     */
+    function readyHintOf (ready) {
+      if (!ready) return ''
+      if (ready.ready) return '（当时 ipcam.tutk_server 已经是 enable，所以不是抢跑）'
+      if (ready.supported) return '（当时 ipcam.tutk_server 还是 ' + (ready.observed || 'disable') + '，可能还没打开云端画面）'
+      return '（打印机没有上报 ipcam.tutk_server，判断不了是否就绪）'
     }
 
     /** 登录成功后的落库：加密保存 token、发现设备。返回发现到的台数与名字（只含名字，不含秘密）。 */
     async function saveCloudLogin (qq, loginResult, accountLabel) {
-      const label = 'Bambu 云账号' + (accountLabel ? '（' + String(accountLabel).replace(/[\r\n]/g, '').slice(0, 30) + '）' : '')
+      // 账号必须打码后再存：这个 label 会进 vault，之后出现在列表 / 同步 / 面板 / 审计里。
+      const masked = accountLabel ? maskAccount(String(accountLabel).replace(/[\r\n]/g, '')) : ''
+      const label = 'Bambu 云账号' + (masked ? '（' + masked + '）' : '')
       const r = await vault.addBinding(qq, {
         label,
         mode: 'cloud',
@@ -1102,6 +1437,34 @@ export default {
         }
       } catch (error) { /* 发现失败不影响登录 */ }
       return { id: r.id, count, names }
+    }
+
+    /**
+     * 一次性迁移：把老数据里凭据标签上的明文账号就地打码。
+     *
+     * 背景：maskAccount 是后来才加的，只改写入路径的话，已经绑好的凭据标签仍然是旧的
+     * （列表里照样显示「Bambu 云账号（15289792992）」）。这里就地重写一遍。
+     *
+     * 型号**不在这里改**：库里存的是内部代号（N2S / C12），它同时是发给云端
+     * TUTK 铸码接口的 dev_version，改存产品名会让云画面铸码对不上。
+     * 用户看到的型号由显示层的 prettyModel() 翻译，所以聊天里照样是 A1。
+     *
+     * @returns {Promise<{relabeled:number}>}
+     */
+    async function migrateLegacyData (onlyQQ) {
+      let relabeled = 0
+      const users = onlyQQ ? [{ qq: String(onlyQQ) }] : vault.listUsers()
+      for (const user of users) {
+        const qq = String(user.qq || '')
+        if (!qq || !vault.isUnlocked(qq)) continue
+        for (const b of vault.listBindings(qq)) {
+          const raw = String(b.label || '')
+          const want = raw.replace(/([^（(]+[（(])([^）)]+)([）)]\s*)$/, (all, head, inner, tail) => head + maskAccount(inner) + tail)
+          if (want === raw) continue
+          try { await vault.renameBinding(qq, b.id, want); relabeled++ } catch (error) { /* 单条失败不影响其它 */ }
+        }
+      }
+      return { relabeled }
     }
 
     // ---------- 离线信封（登录 / 迁移共用） ----------
@@ -1242,7 +1605,12 @@ export default {
       const helpFor = (q, page) => helpPage(page || 1, !!(q && q.isOwner))
       // 只发「/打印机」= 要看帮助：和「/打印机 帮助」完全一样（合并转发，不刷屏）
       if (!text) return { forwardNodes: helpForwardNodes(!!(who && who.isOwner)), fallback: helpFor(who, 1) }
-      const parts = text.split(/\s+/)
+      let parts = text.split(/\s+/)
+      // 容忍「/打印机 打印机 状态」这种重复写命令名的情况：
+      // 宿主把整段 "打印机 状态" 当参数传进来时，head 会是「打印机」，
+      // 匹配不到任何分支就直接掉进兜底的帮助页 —— 用户只是想看状态。
+      const CMD_WORDS = /^(打印机|拓竹|bambu|3dprint)$/
+      while (parts.length > 1 && CMD_WORDS.test(String(parts[0] || '').toLowerCase())) parts = parts.slice(1)
       const head = String(parts[0] || '').toLowerCase()
       const rest = parts.slice(1).join(' ').trim()
 
@@ -1435,17 +1803,215 @@ export default {
           const found = await discoverDevices({ accessToken: secret.accessToken, uid: secret.uid, region: secret.region })
           if (found.ok) {
             await vault.setDiscoveredPrinters(who.userId, b.id, found.devices)
-            lines.push('· ' + b.label + '：' + found.devices.length + ' 台' + (found.devices.length ? '（' + found.devices.map((d) => d.name || '未命名').join('、') + '）' : ''))
+            lines.push('· ' + b.label + '：' + found.devices.length + ' 台' + (found.devices.length ? '（' + found.devices.map((d) => (d.name || '未命名') + (d.model ? ' ' + d.model : '')).join('、') + '）' : ''))
           } else {
             lines.push('· ' + b.label + '：拉取失败（' + found.error + '）')
           }
         }
+        // 顺带把老数据修一遍：凭据标签上的明文账号就地打码。
+        // 放在同步里（而不是启动时）因为要联网拉设备列表，由用户触发更可控。
+        let mig = { relabeled: 0 }
+        try { mig = await migrateLegacyData(who.userId) } catch (error) { /* 迁移失败不影响同步结果 */ }
         await audit(who.userId, 'sync', true, String(list.length))
-        return '云端设备已同步：\n' + lines.join('\n')
+        return '云端设备已同步：\n' + lines.join('\n') +
+          (mig.relabeled ? '\n\n（顺手把 ' + mig.relabeled + ' 条凭据上的明文账号打码了）' : '')
+      }
+
+      /**
+       * 单台诊断（供「诊断」命令在单台/多台场景复用）。
+       * 只读，不改任何状态；输出里不出现 token / 访问码 / 证书内容。
+       */
+      async function diagOne (p, who) {
+        const s2 = settings()
+        const out = []
+        const rawModel = String(p.model || '')
+        const model = prettyModel(rawModel)
+        out.push('🔍 诊断：' + (p.name || p.label || '这台打印机'))
+        out.push('序列号 ' + (maskSerial(p.serial) || '未知') + ' · 型号 ' + (model || '未知') +
+          (rawModel && model && rawModel !== model ? '（代号 ' + rawModel + '）' : ''))
+        out.push('')
+        out.push('【1】凭据')
+        out.push('  模式：' + (p.mode === 'cloud' ? '云端' : '本地'))
+        out.push('  accessToken：' + (p.accessToken ? '有（' + String(p.accessToken).length + ' 字符）' : '没有'))
+        out.push('  uid：' + (p.uid ? '有（' + String(p.uid).length + ' 位）' : '没有'))
+        out.push('  region：' + (p.region || '未设置'))
+        out.push('  访问码：' + (p.accessCode ? '有' : '没有'))
+        out.push('  IP：' + (p.ip ? maskIp(p.ip) : '没有'))
+        out.push('  保险箱：' + (vault.isUnlocked(who.userId) ? '已解锁' : '未解锁'))
+        out.push('')
+        out.push('【2】接口选择')
+        const ep = endpointOf(p, who)
+        out.push('  结果：' + (ep.ok ? '✅ ' + (ep.transport === 'cloud' ? '云端' : '局域网') : '❌ ' + (ep.code || '') + ' ' + (ep.message || '')))
+        if (ep.ok) {
+          const t = targetOf(p, who)
+          out.push('  主机：' + (t.host || '(空)') + ':' + (t.port || 8883))
+          out.push('  MQTT 用户名：' + (t.mode === 'cloud' ? (t.uid ? 'u_<uid>（有）' : '❌ 缺 uid') : 'bblp'))
+        }
+        out.push('')
+        out.push('【3】真连一次')
+        let lastReport = null
+        if (!ep.ok) {
+          out.push('  跳过（接口没选出来）')
+        } else {
+          const t = targetOf(p, who)
+          try {
+            const r = await manager.status(t, { timeoutMs: Math.min(8000, s2.requestTimeoutMs || 6000), force: true })
+            if (r.ok) {
+              lastReport = r.report || null
+              const st = normalizeStatus(r.report || r.status || {}, {})
+              out.push('  ✅ 收到报文' + (r.stale ? '（数据可能过期）' : ''))
+              out.push('  状态：' + ((st && st.stateText) || '未知') + ' · 进度 ' + (st && st.percent !== null && st.percent !== undefined ? st.percent + '%' : '未知'))
+            } else {
+              out.push('  ❌ ' + r.code + '：' + r.error)
+            }
+          } catch (error) {
+            out.push('  ❌ 抛错：' + explain(error))
+          }
+        }
+        out.push('')
+        // 「拍照不出图」以前只能靠猜。这一段把云端画面整条链路一次列清楚：打印机侧的
+        // 画面通道字段、抓帧桥、BambuSource 库，最后真铸一次码看云端到底推不推 prepare。
+        out.push('【4】云画面（云端 TUTK）')
+        if (p.mode !== 'cloud') {
+          out.push('  这台是局域网绑定，不用云画面')
+        } else {
+          const pr0 = (lastReport && lastReport.print && typeof lastReport.print === 'object') ? lastReport.print : {}
+          const ipc0 = (pr0.ipcam && typeof pr0.ipcam === 'object') ? pr0.ipcam : ((lastReport && lastReport.ipcam) || {})
+          const lv0 = pr0.liveview || (lastReport && lastReport.liveview)
+          out.push('  ipcam 位置：' + (pr0.ipcam ? 'print.ipcam' : ((lastReport && lastReport.ipcam) ? '顶层 ipcam' : '没有')))
+          out.push('  tutk_server：' + (ipc0.tutk_server === undefined ? '(无此字段)' : String(ipc0.tutk_server)))
+          out.push('  agora_service：' + (ipc0.agora_service === undefined ? '(无此字段)' : String(ipc0.agora_service)))
+          out.push('  brtc_service：' + (ipc0.brtc_service === undefined ? '(无此字段)' : String(ipc0.brtc_service)))
+          out.push('  ipcam_dev：' + (ipc0.ipcam_dev === undefined ? '(无此字段)' : String(ipc0.ipcam_dev)))
+          // 开发者模式决定云端 prepare 收明文还是 ttcode_enc：开着才有救（见 devModeOf）
+          const devMode = devModeOf(pr0.fun)
+          out.push('  开发者模式：' + (devMode === 'on'
+            ? '开（固件接受明文 ttcode，云端 prepare 能被接受）'
+            : devMode === 'off'
+              ? '关 / 安全模式（固件只认 ttcode_enc，云端必须有 PoP 才会下发）'
+              : '判断不了（这台没上报 print.fun）'))
+          out.push('  liveview：' + (lv0 && typeof lv0 === 'object' ? JSON.stringify(lv0) : '(还没有 prepare 回执)'))
+          const fieldNames = Object.keys(pr0)
+          out.push('  print 字段（' + fieldNames.length + '）：' + (fieldNames.length ? fieldNames.join(', ') : '(空)'))
+          // 固件版本只在 print.module[] 的 ota.sw_ver 里；A1 的报文没有 module，
+          // 这时 dev_version 会回退机型代号（v1.1.2 一直这么发，那时是能出图的）。
+          let dv = String(p.model || '')
+          let dvSource = p.model ? '机型代号' : '空'
+          const mods0 = Array.isArray(pr0.module) ? pr0.module : []
+          const ota0 = mods0.find((m) => m && String(m.name || '').toLowerCase() === 'ota')
+          if (ota0 && ota0.sw_ver) { dv = String(ota0.sw_ver); dvSource = 'sw_ver' }
+          out.push('  dev_version：' + (dv ? dv + '（来自 ' + dvSource + '）' : '(空，铸码会缺这个字段)'))
+          try {
+            const bridgePath = String(s2.tutkBridgePath || '').trim() || defaultBridgePath(api.dir)
+            const bc = await checkBridgeBinary(bridgePath, { libPath: String(s2.tutkLibPath || '').trim() })
+            out.push('  抓帧桥：' + (bc.ok ? '✅ ' + (bc.path ? path.basename(bc.path) : '有') : '❌ ' + (bc.code || '') + ' ' + (bc.message || '')))
+            out.push('  BambuSource：' + (bc.libOk
+              ? '✅ ' + (bc.libPath || '有') + (bc.libSource ? '（来自 ' + bc.libSource + '）' : '')
+              : '❌ ' + (bc.libMessage || '没找到')))
+          } catch (error) {
+            out.push('  抓帧桥：❌ 检查时抛错：' + explain(error))
+          }
+          out.push('  采集窗口：' + Math.min(60, Math.max(2, Math.round((Number(s2.tutkTimeoutMs) || TUTK_DEFAULT_TIMEOUT_MS) / 1000))) + ' 秒（tutkTimeoutMs）')
+
+          // 真铸一次码，看云端推不推 prepare、tutk_server 翻不翻。
+          // 只消费一枚一次性 ttcode，不会影响正在打印的任务。
+          out.push('')
+          out.push('【4.1】试铸码 + 等云端 prepare（会真铸一次，不影响打印）')
+          if (!p.accessToken) {
+            out.push('  跳过：这台没有云端 token')
+          } else {
+            try {
+              const mintedDiag = await mintTutkConfigured({
+                accessToken: String(p.accessToken),
+                serial: p.serial,
+                region: p.region || 'us',
+                devVersion: dv,
+                timeoutMs: 12000,
+              })
+              if (!mintedDiag.ok) {
+                out.push('  ❌ 铸码失败：' + (mintedDiag.code || '') + ' ' + (mintedDiag.error || ''))
+              } else {
+                out.push('  ✅ 铸码成功（uid ' + String(mintedDiag.uid || '').length + ' 字符）')
+                const lvDeadline = Number(testHooks.tutkReadyDeadlineMs) > 0 ? Number(testHooks.tutkReadyDeadlineMs) : 8000
+                const seen = await waitForLiveview(p, who, lvDeadline)
+                out.push('  liveview 回执：' + (seen.liveview ? JSON.stringify(seen.liveview) : '❌ 8 秒内没收到（云端没推 prepare）'))
+                // 回执本身就是判决书：带 ttcode_enc 才算成功；带明文 ttcode + 84033543 就是固件拒收
+                const verdict = prepareRejectionOf(seen.liveview, mintedDiag.uid)
+                if (verdict === 'PREPARE_SECURED') {
+                  out.push('  ❗ 判定：固件拒收明文 ttcode（err_code ' + PREPARE_ERR_SECURED + '）。' +
+                    (mintedDiag.popConfigured
+                      ? '当前请求已附本机 PoP，但云端仍走明文回退；请核对 app leaf、平台和账号授权。'
+                      : '当前未配置 PoP。请在设置中填写你有权使用的 app leaf 与匹配私钥后重试；本模块不会提取 Studio 私钥。'))
+                } else if (verdict === 'PREPARE_EMPTY') {
+                  out.push('  ❗ 判定：云端推了个空壳 prepare（既没 ttcode_enc 也没说成功）。')
+                } else if (seen.liveview && String(seen.liveview.ttcode_enc || '')) {
+                  out.push('  ✅ 判定：回执带 ttcode_enc，云端侧正常；tutk_server 没翻就是打印机侧的问题。')
+                }
+                out.push('  tutk_server：' + (seen.tutkServer === 'enable'
+                  ? '✅ enable'
+                  : '❌ ' + (seen.tutkServer || 'disable') + (seen.tutkServer ? '' : '（没上报）')))
+              }
+            } catch (error) {
+              out.push('  ❌ 试铸码抛错：' + explain(error))
+            }
+          }
+        }
+        out.push('')
+        out.push('【5】配置')
+        out.push('  总开关：' + (s2.enabled ? '开' : '关'))
+        out.push('  默认接口：' + (s2.defaultInterface || 'cloud') + ' · 主人可用本地：' + (s2.ownerLocalAllowed ? '是' : '否'))
+        out.push('  超时：' + (s2.requestTimeoutMs || 6000) + 'ms')
+        return out.join('\n')
+      }
+
+      /**
+       * /打印机 诊断 —— 只读自检，用来定位「状态不显示」卡在哪一步。
+       *
+       * 输出里**绝不出现**任何秘密：token / 访问码 / 证书内容一律不打。
+       * 只报「有没有、多长、选的哪条路、错在第几步」。
+       */
+      if (/^(诊断|自检|diag|doctor)$/.test(head)) {
+        const list = listOf(who.userId)
+        if (!list.length) return noPrinterHint(who.userId)
+        const diagSel = String(rest || '').trim()
+        // 没指定 + 有多台：每台一段，用**合并转发**收成一张卡片，不刷屏
+        if (!diagSel && list.length > 1) {
+          const items = []
+          for (const one of list) items.push({ name: (one.name || one.label || '打印机'), body: await diagOne(one, who) })
+          return {
+            forwardNodes: multiForwardNodes(items),
+            fallback: items.map((x) => x.body).join('\n\n' + '─'.repeat(20) + '\n\n'),
+          }
+        }
+        // 诊断用独立的记忆槽（chatId + ':diag'），不去动状态/控制命令那份选择记忆——
+        // 否则「诊断第 2 台」会把之后所有 /打印机 状态 都带到第 2 台上，看起来像数据没更新。
+        const picked = pickSelected(list, who, msg.chatId + ':diag', rest)
+        if (!picked.ok) return needsChoice(picked)
+        return diagOne(picked.printer, who)
       }
 
       if (/^(状态|status|进度)$/.test(head)) {
         const list = listOf(who.userId)
+        const sel = String(rest || '').trim()
+        // 没指定 + 有多台：每台一段，用**合并转发**收成一张卡片，不刷屏。
+        // 以前这里先反问「你要看哪台」，多台用户每次都得再回一个数字才算看到状态。
+        if (!sel && list.length > 1) {
+          const items = []
+          for (const printer of list) {
+            const label = printer.name || printer.label || '打印机'
+            const hidden = ensureVisible(printer, who, msg, s)
+            if (hidden) { items.push({ name: label, body: hidden }); continue }
+            if (!canUseScope(printer, 'status')) { items.push({ name: label, body: '这个授权没有「查看」范围。' }); continue }
+            if (!printer.granted && !vault.isUnlocked(who.userId)) { items.push({ name: label, body: lockedHint() }); continue }
+            const one = await fetchStatus(printer, { reveal: g.isPrivate, chat: { ...msg, isOwner: who.isOwner } })
+            await audit(who.userId, 'status', one.ok, one.ok ? '' : one.code, printer.ref)
+            items.push({ name: label, body: one.ok ? one.text : one.message })
+          }
+          return {
+            forwardNodes: multiForwardNodes(items),
+            fallback: items.map((x) => x.body).join('\n\n'),
+          }
+        }
         const picked = pickSelected(list, who, msg.chatId, rest)
         if (!picked.ok) return needsChoice(picked)
         const hidden = ensureVisible(picked.printer, who, msg, s)
@@ -1541,7 +2107,9 @@ export default {
         const shot = await snapshotOf(picked.printer, who)
         await audit(who.userId, 'photo', shot.ok, shot.ok ? shot.note : shot.code, picked.printer.ref)
         if (!shot.ok) return '拍照失败：' + shot.message
-        return { image: shot.jpeg, caption: '📷 ' + (picked.printer.name || '打印机') + ' 当前画面' + (shot.note ? '（' + shot.note + '）' : '') }
+        // 说明文字只给拍摄对象，不附「云端 TUTK 画面（MJPEG 经 bambu-tutk-bridge.exe）」这类
+        // 实现细节：用户只想知道是谁的画面。通道信息仍写进审计（上一行的 note）。
+        return { image: shot.jpeg, caption: '📷 ' + (picked.printer.name || '打印机') + ' 当前画面' }
       }
 
       if (/^(授权|grant)$/.test(head)) {
@@ -2375,7 +2943,7 @@ export default {
       let secret
       try { secret = vault.secretOf(qq, picked.printer.bindingId) } catch (error) { return { ok: false, code: 'LOCKED', message: explain(error) } }
       if (!secret || secret.mode !== 'cloud' || !secret.accessToken) return { ok: false, code: 'NO_TOKEN', message: '这台打印机没有云端 token' }
-      const minted = await (testHooks.mintTutcode || mintTutcode)({ accessToken: secret.accessToken, serial: picked.printer.serial, region: secret.region || picked.printer.region || 'us', devVersion: picked.printer.model || '', timeoutMs: 12000 })
+      const minted = await mintTutkConfigured({ accessToken: secret.accessToken, serial: picked.printer.serial, region: secret.region || picked.printer.region || 'us', devVersion: picked.printer.model || '', timeoutMs: 12000 })
       await audit(qq, 'tutk-mint', minted.ok, minted.ok ? '' : minted.code, picked.printer.ref)
       return minted.ok
         ? { ok: true, message: '云端已发放 TUTK 凭据，这台打印机支持云画面。', printer: { name: picked.printer.name || '', serialMasked: maskSerial(picked.printer.serial) } }

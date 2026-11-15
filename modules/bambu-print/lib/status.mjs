@@ -404,6 +404,32 @@ export function formatBrief(status, opts = {}) {
   return parts.join(' · ')
 }
 
+/**
+ * 内部型号代号 -> 产品名。
+ *
+ * 云端 dev_product_name、局域网 dev_model 给的都是内部代号（N2S / C12 / BL-P001），
+ * 直接显示出来用户看到的是「型号 N2S」，根本认不出是哪台机器。
+ * 这里只收有把握的几个；**未知代号原样返回**，绝不猜、也不编造。
+ * @param {string} model 型号代号或产品名
+ * @returns {string}
+ */
+const MODEL_NAMES = {
+  N1: 'A1 mini',
+  N2S: 'A1',
+  C11: 'P1P',
+  C12: 'P1S',
+  'BL-P001': 'X1 Carbon',
+  'BL-P002': 'X1',
+  'BL-P003': 'X1E',
+  O1D: 'H2D',
+}
+
+export function prettyModel(model) {
+  const raw = str(model)
+  if (!raw) return ''
+  return MODEL_NAMES[raw.toUpperCase()] || raw
+}
+
 function maskSerial(serial) {
   const text = str(serial)
   if (!text) return '未知'
@@ -419,7 +445,7 @@ export function formatChoiceList(printers) {
     .map((item, index) => {
       const p = item && typeof item === 'object' ? item : {}
       const name = str(p.name) || str(p.label) || '未命名打印机'
-      const model = str(p.model)
+      const model = prettyModel(p.model)
       const serial = maskSerial(p.serial)
       const label = str(p.label)
       const head = index + 1 + '. ' + name

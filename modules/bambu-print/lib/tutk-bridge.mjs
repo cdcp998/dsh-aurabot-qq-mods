@@ -17,6 +17,7 @@ import { spawn as nodeSpawn } from 'node:child_process'
 import { access, chmod, constants, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { TUTK_EXIT_CODES } from './tutk-session.mjs'
 
 export const BRIDGE_MAX_BYTES = 16 * 1024 * 1024
 export const BRIDGE_DEFAULT_SECONDS = 8
@@ -36,6 +37,21 @@ export const BAMBUSOURCE_ADVICE = '需要一份 BambuSource 库（OBN 的产物�
     : '对应平台的 OBN 产物（当前平台没有预编译包，需要自己编，见 docs/TUTK.md）；')
 
 const str = (v, max = 500) => (v == null ? '' : String(v).trim().slice(0, max))
+
+/**
+ * 桥的失败退出码 → 一句人话。不含任何凭据（stderr 已经按 URL 参数值脱敏）。
+ *
+ * 特别注意 NO_SAMPLES：C 桥把 Bambu_Open / Bambu_StartStream 的 would_block 超时
+ * 当成「继续往下走」，所以「打印机还没就绪」最终常常表现成 8（没拿到样本），
+ * 而不是 5 / 6。上层要把它当成可重试，不能直接说「没开云画面」。
+ */
+const BRIDGE_FAILURE_TEXT = {
+  TUTK_CREATE_FAILED: '桥没能建立 TUTK 会话（Bambu_Create 失败）：BambuSource 版本不匹配，或云画面地址不完整。',
+  TUTK_OPEN_FAILED: '云端画面连不上打印机（Bambu_Open 失败）：ttcode 刚铸好、打印机还没就绪，或打印机离线。',
+  TUTK_START_FAILED: '连上了但没能开始取流（Bambu_StartStream 失败）：打印机没开云画面，或账号没有云画面权限。',
+  DUMP_FAILED: '桥写不了临时样本文件（检查临时目录权限和磁盘空间）。',
+  NO_SAMPLES: '桥连上了，但采集窗口内没拿到任何画面样本（打印机没开云画面、ttcode 已过期，或还没就绪）。',
+}
 
 /**
  * 桥产物的 sha256 清单校验。
@@ -182,10 +198,14 @@ function run (cmd, args, { timeoutMs, spawnImpl = nodeSpawn, secrets = [], stdin
         child.stdin?.end?.()
       } catch { /* 对方没有 stdin：继续等它自己退出 */ }
     }
+    // 退出码语义见 assets/tutk-bridge/bambu-tutk-bridge.c 的 return 值：
+    //   2 用法错误 / 3 找不到库 / 4 Create 失败 / 5 Open 失败 /
+    //   6 StartStream 失败 / 7 写不了样本 / 8 没拿到样本。
+    // 以前只有 3 被单独认出来，5/6/8 全被压成 'EXIT'，上层只能报一句
+    // 「TUTK 抓帧失败」，分不清是「没就绪」还是「没开云画面」。
     child.on?.('close', (code) => {
       if (code === 0) finish({ ok: true, stdout: stdoutOverflow ? null : stdout, overflow: stdoutOverflow })
-      // 3 = 找不到 / 加载不了 BambuSource；8 = 库连上了但没拿到画面
-      else finish({ ok: false, code: code === 3 ? 'NO_BAMBUSOURCE' : 'EXIT', exitCode: code, stdout: stdoutOverflow ? null : stdout, error: '桥接程序退出码 ' + String(code), detail: stderr.replace(/\s+/g, ' ').slice(0, 400) })
+      else finish({ ok: false, code: TUTK_EXIT_CODES[code] || 'EXIT', exitCode: code, stdout: stdoutOverflow ? null : stdout, error: '桥接程序退出码 ' + String(code), detail: stderr.replace(/\s+/g, ' ').slice(0, 400) })
     })
   })
 }
@@ -197,7 +217,9 @@ function run (cmd, args, { timeoutMs, spawnImpl = nodeSpawn, secrets = [], stdin
  */
 function looksLikeUnknownArgs (r) {
   if (!r || r.ok) return false
-  if (r.code !== 'EXIT') return false
+  // 注意：这里**不能**再按 code === 'EXIT' 过滤。退出码现在会被映射成
+  // BRIDGE_USAGE / TUTK_OPEN_FAILED 之类的语义码，按旧条件过滤会让
+  // 「自定义桥不认识 --url-file，退出码 2」不再回退到旧协议。
   const code = Number(r.exitCode)
   if ([1, 2, 64, 70, 78].includes(code)) return true
   return /usage|unknown (option|argument|flag)|unrecognized|invalid option|--url-file/i.test(String(r.detail || ''))
@@ -279,7 +301,13 @@ export async function captureViaBridge (opts = {}) {
         return { ok: false, code: 'BRIDGE_FAILED', error: 'TUTK 抓帧失败（检查桥路径与执行权限）' + (bridge.detail ? '：' + bridge.detail : '') }
       }
       if (!looksLikeUnknownArgs(bridge)) {
-        return { ok: false, code: 'BRIDGE_FAILED', error: 'TUTK 抓帧失败' + (bridge.detail ? '：' + bridge.detail : '') }
+        const text = BRIDGE_FAILURE_TEXT[bridge.code]
+        return {
+          ok: false,
+          code: text ? bridge.code : 'BRIDGE_FAILED',
+          error: (text || ('TUTK 抓帧失败（' + String(bridge.error || '未知原因') + '）')) + (bridge.detail ? '：' + bridge.detail : ''),
+          exitCode: bridge.exitCode,
+        }
       }
       // 落到下面走旧协议
     } else {

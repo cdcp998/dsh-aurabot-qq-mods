@@ -122,7 +122,32 @@ export const SETTING_RULES = {
     min: 3000,
     max: 60000,
     label: '抓帧超时（毫秒）',
-    hint: '云端抓一帧最长等多久（3000~60000）。',
+    hint: '云端抓一帧最长等多久（3000~60000），也就是抓帧桥的采集窗口。别为了快把它调小：窗口太短会只剩没有关键帧的中间帧，反而解不出图。',
+  },
+  tutkAppCertPath: {
+    kind: 'text',
+    def: '',
+    label: 'TUTK app leaf 证书路径（可选）',
+    hint: '安全模式云端画面需要 PoP。只填你有权使用、与私钥匹配的 app leaf PEM；模块不会提取或内置 Bambu Studio 凭据。',
+  },
+  tutkAppKeyPath: {
+    kind: 'text',
+    def: '',
+    label: 'TUTK app 私钥路径（可选）',
+    hint: '与上面证书匹配的 RSA PEM 私钥。保存在本机受限目录，不要发到聊天或提交到仓库。',
+  },
+  tutkClientOsType: {
+    kind: 'enum',
+    def: 'linux',
+    values: ['linux', 'windows'],
+    label: 'TUTK app 证书平台',
+    hint: '必须与 app leaf 对应平台一致。Windows leaf 还需要真实的 executable-info JSON。',
+  },
+  tutkExecutableInfoPath: {
+    kind: 'text',
+    def: '',
+    label: 'Windows executable-info JSON 路径（可选）',
+    hint: '仅 Windows app leaf 需要；必须是对应已签名 Bambu Studio 可执行文件的真实 JSON，不能用 {} 代替。',
   },
   enrollBaseUrl: {
     kind: 'text',
